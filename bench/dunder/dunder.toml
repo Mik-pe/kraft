@@ -1,6 +1,6 @@
 name = "kraft-bench"
 version = "0.1.0"
-dunder = "2.8"
+dunder = "2.9"
 root = "src/main.ddr"
 
 [dependencies]
