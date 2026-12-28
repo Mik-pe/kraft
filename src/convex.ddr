@@ -1,0 +1,3783 @@
+// General convex hull storage, GJK distance/intersection, zero-alloc EPA,
+// reference/incident Sutherland-Hodgman manifold clipping, and shape raycast / sphere-cast queries.
+// Conventions match src/types.ddr:
+// - Right-handed Y-up, meters/kg/seconds.
+// - Contact normal points from body A -> body B (separating B moves B along +normal).
+// - penetration >= 0 when overlapping (dot(world_a - world_b, normal) ~= penetration).
+// - Plane signed distance: dot(normal, p) - d >= 0 is outside/above.
+// - Capsule local segment: (0, -half_height, 0) to (0, +half_height, 0).
+capability unsafe
+
+import prick.geom.Aabb
+import prick.mat.Mat3
+import prick.quat.Quat
+import prick.vec.Vec3
+import .types.{
+    ContactManifold,
+    ContactPoint,
+    INVALID_INDEX,
+    MANIFOLD_FLAG_SPECULATIVE,
+    MAX_MANIFOLD_POINTS,
+    RaycastHit,
+    SHAPE_BOX,
+    SHAPE_CAPSULE,
+    SHAPE_CONVEX_HULL,
+    SHAPE_PLANE,
+    SHAPE_SPHERE,
+    Shape,
+    ShapeCastHit,
+    Transform,
+    is_finite_f32,
+    is_finite_vec3,
+}
+
+const GJK_MAX_ITERS: usize = usize(64)
+const EPA_MAX_VERTS: usize = usize(64)
+const EPA_MAX_FACES: usize = usize(128)
+const EPA_MAX_EDGES: usize = usize(128)
+const EPA_MAX_ITERS: usize = usize(48)
+const CA_MAX_ITERS: usize = usize(64)
+const MAX_CLIP_VERTS: usize = usize(16)
+const MAX_FACE_VERTS: usize = usize(16)
+
+const EPS_SQ: f32 = f32(1.0e-12)
+const EPS_LEN: f32 = f32(1.0e-6)
+const EPA_TOL: f32 = f32(1.0e-4)
+const GJK_TOL: f32 = f32(1.0e-5)
+const PARALLEL_EPS: f32 = f32(1.0e-8)
+
+// ---- Public Types ----
+
+// Flat POD metadata descriptor for a convex hull stored inside ConvexHullStore.
+@repr(C)
+pub struct ConvexHull {
+    vert_offset: u32,
+    vert_count: u32,
+    face_offset: u32,
+    face_count: u32,
+    index_offset: u32,
+    index_count: u32,
+    edge_offset: u32,
+    edge_count: u32,
+    local_min: Vec3,
+    local_max: Vec3,
+    com: Vec3,
+    volume: f32,
+    bounding_radius: f32,
+    inertia_tensor: Mat3,
+    inertia_diag: Vec3,
+}
+
+impl ConvexHull {
+    @inline(always)
+    @thread_safe
+    pub fn empty() -> Self {
+        Self {
+            vert_offset: u32(0),
+            vert_count: u32(0),
+            face_offset: u32(0),
+            face_count: u32(0),
+            index_offset: u32(0),
+            index_count: u32(0),
+            edge_offset: u32(0),
+            edge_count: u32(0),
+            local_min: Vec3::zero(),
+            local_max: Vec3::zero(),
+            com: Vec3::zero(),
+            volume: f32(0.0),
+            bounding_radius: f32(0.0),
+            inertia_tensor: Mat3::zero(),
+            inertia_diag: Vec3::zero(),
+        }
+    }
+}
+
+// Flat arena storage for all convex hulls (zero nested heap slices).
+pub struct ConvexHullStore {
+    hulls: []ConvexHull,
+    vertices: []Vec3,
+    face_normals: []Vec3,
+    face_d: []f32,
+    face_vert_offset: []u32,
+    face_vert_count: []u32,
+    face_indices: []u32,
+    edge_a: []u32,
+    edge_b: []u32,
+}
+
+@repr(C)
+pub struct GjkDistanceResult {
+    intersecting: bool,
+    distance: f32,
+    point_a: Vec3,
+    point_b: Vec3,
+    normal: Vec3,
+    iterations: u32,
+}
+
+@repr(C)
+pub struct EpaResult {
+    valid: bool,
+    depth: f32,
+    normal: Vec3,
+    point_a: Vec3,
+    point_b: Vec3,
+    iterations: u32,
+}
+
+// ---- Internal Support & Geometry Structs ----
+
+@repr(C)
+struct SupportShape {
+    kind: u8,
+    margin: f32,
+    pos: Vec3,
+    axis_x: Vec3,
+    axis_y: Vec3,
+    axis_z: Vec3,
+    half_extents: Vec3,
+    seg_a: Vec3,
+    seg_b: Vec3,
+    hull_index: u32,
+    inv_rot: Quat,
+    rot: Quat,
+}
+
+@repr(C)
+struct SimplexVert {
+    p: Vec3,
+    a: Vec3,
+    b: Vec3,
+    id_a: u32,
+    id_b: u32,
+}
+
+impl SimplexVert {
+    @inline(always)
+    @thread_safe
+    fn zero() -> Self {
+        Self {
+            p: Vec3::zero(),
+            a: Vec3::zero(),
+            b: Vec3::zero(),
+            id_a: u32(0),
+            id_b: u32(0),
+        }
+    }
+}
+
+@repr(C)
+struct Simplex {
+    verts: [SimplexVert; 4],
+    count: usize,
+}
+
+impl Simplex {
+    @inline(always)
+    @thread_safe
+    fn empty() -> Self {
+        z := SimplexVert::zero()
+        Self { verts: [z, z, z, z], count: usize(0) }
+    }
+}
+
+@repr(C)
+struct EpaFace {
+    a: u32,
+    b: u32,
+    c: u32,
+    normal: Vec3,
+    dist: f32,
+    alive: u8,
+}
+
+impl EpaFace {
+    @inline(always)
+    @thread_safe
+    fn zero() -> Self {
+        Self {
+            a: u32(0),
+            b: u32(0),
+            c: u32(0),
+            normal: Vec3::unit_y(),
+            dist: f32(0.0),
+            alive: u8(0),
+        }
+    }
+}
+
+@repr(C)
+struct EpaEdge {
+    a: u32,
+    b: u32,
+}
+
+impl EpaEdge {
+    @inline(always)
+    @thread_safe
+    fn zero() -> Self {
+        Self { a: u32(0), b: u32(0) }
+    }
+}
+
+@repr(C)
+struct ClipVert {
+    p: Vec3,
+    feature_id: u32,
+}
+
+impl ClipVert {
+    @inline(always)
+    @thread_safe
+    fn zero() -> Self {
+        Self { p: Vec3::zero(), feature_id: u32(0) }
+    }
+}
+
+@repr(C)
+struct PolyFace {
+    verts: [Vec3; 16],
+    vert_ids: [u32; 16],
+    count: usize,
+    normal: Vec3,
+    d: f32,
+    face_index: u32,
+}
+
+impl PolyFace {
+    @inline(always)
+    @thread_safe
+    fn empty() -> Self {
+        Self {
+            verts: [Vec3::zero(); 16],
+            vert_ids: [u32(0); 16],
+            count: usize(0),
+            normal: Vec3::unit_y(),
+            d: f32(0.0),
+            face_index: u32(0),
+        }
+    }
+}
+
+// ---- Utility Helpers ----
+
+@inline(always)
+@thread_safe
+fn safe_normalize_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    l2 := v.length_sq()
+    if l2 > f32(1.0e-18) && is_finite_f32(l2) {
+        return v.scale(f32(1.0) / l2.sqrt())
+    }
+    fallback
+}
+
+@inline(always)
+@thread_safe
+fn any_ortho_unit(v: Vec3) -> Vec3 {
+    if v.x.abs() >= f32(0.57735027) {
+        safe_normalize_or(Vec3::new(v.y, -v.x, f32(0.0)), Vec3::unit_z())
+    } else {
+        safe_normalize_or(Vec3::new(f32(0.0), v.z, -v.y), Vec3::unit_x())
+    }
+}
+
+@inline(always)
+@thread_safe
+fn pack_feature_id(a: u32, b: u32, c: u32) -> u32 {
+    h0 := a.bit_and(u32(0x3FF)).shl(20)
+    h1 := b.bit_and(u32(0x3FF)).shl(10)
+    h2 := c.bit_and(u32(0x3FF))
+    h0.bit_or(h1).bit_or(h2)
+}
+
+@inline(always)
+@thread_safe
+fn plane_from_transform(shape: &Shape, xf: &Transform) -> (Vec3, f32) {
+    n_local := safe_normalize_or(shape.normal, Vec3::unit_y())
+    n_w := safe_normalize_or(xf.transform_dir(n_local), Vec3::unit_y())
+    p0_local := n_local.scale(shape.plane_d)
+    p0_w := xf.transform_point(p0_local)
+    (n_w, n_w.dot(p0_w))
+}
+
+@inline(always)
+@thread_safe
+fn support_shape_from(shape: &Shape, xf: &Transform) -> SupportShape {
+    k := shape.kind_u8()
+    rot := xf.rot.normalize_or_identity()
+    inv_rot := rot.conjugate()
+    ax := rot.rotate_vec3(Vec3::unit_x())
+    ay := rot.rotate_vec3(Vec3::unit_y())
+    az := rot.rotate_vec3(Vec3::unit_z())
+    hh := shape.half_height.max(f32(0.0))
+    margin := if k == SHAPE_SPHERE || k == SHAPE_CAPSULE {
+        shape.radius.max(f32(0.0))
+    } else {
+        f32(0.0)
+    }
+    SupportShape {
+        kind: k,
+        margin: margin,
+        pos: xf.pos,
+        axis_x: ax,
+        axis_y: ay,
+        axis_z: az,
+        half_extents: shape.half_extents,
+        seg_a: xf.pos.sub(ay.scale(hh)),
+        seg_b: xf.pos.add(ay.scale(hh)),
+        hull_index: shape.hull_index,
+        inv_rot: inv_rot,
+        rot: rot,
+    }
+}
+
+@inline(always)
+@thread_safe
+fn support_shape_world(s: &SupportShape, hulls: &ConvexHullStore, dir: Vec3) -> (Vec3, u32) {
+    if s.kind == SHAPE_SPHERE {
+        return (s.pos, u32(0))
+    }
+    if s.kind == SHAPE_CAPSULE {
+        if dir.dot(s.axis_y) >= f32(0.0) {
+            return (s.seg_b, u32(1))
+        }
+        return (s.seg_a, u32(0))
+    }
+    if s.kind == SHAPE_BOX {
+        sx := if dir.dot(s.axis_x) >= f32(0.0) { f32(1.0) } else { f32(-1.0) }
+        sy := if dir.dot(s.axis_y) >= f32(0.0) { f32(1.0) } else { f32(-1.0) }
+        sz := if dir.dot(s.axis_z) >= f32(0.0) { f32(1.0) } else { f32(-1.0) }
+        p := s.pos
+            .add(s.axis_x.scale(sx * s.half_extents.x))
+            .add(s.axis_y.scale(sy * s.half_extents.y))
+            .add(s.axis_z.scale(sz * s.half_extents.z))
+        bx := if sx > f32(0.0) { u32(1) } else { u32(0) }
+        by := if sy > f32(0.0) { u32(2) } else { u32(0) }
+        bz := if sz > f32(0.0) { u32(4) } else { u32(0) }
+        return (p, bx.bit_or(by).bit_or(bz))
+    }
+    if s.kind == SHAPE_CONVEX_HULL && hulls.is_valid(s.hull_index) {
+        ld := s.inv_rot.rotate_vec3(dir)
+        (lp, lid) := hulls.support_local(s.hull_index, ld)
+        return (s.rot.rotate_vec3(lp).add(s.pos), lid)
+    }
+    (s.pos, u32(0))
+}
+
+@inline(always)
+@thread_safe
+fn support_minkowski(
+    sa: &SupportShape,
+    sb: &SupportShape,
+    hulls: &ConvexHullStore,
+    dir: Vec3,
+) -> SimplexVert {
+    (pa, ia) := support_shape_world(sa, hulls, dir)
+    (pb, ib) := support_shape_world(sb, hulls, dir.neg())
+    SimplexVert {
+        p: pa.sub(pb),
+        a: pa,
+        b: pb,
+        id_a: ia,
+        id_b: ib,
+    }
+}
+
+// ---- ConvexHullStore ----
+
+impl ConvexHullStore {
+    @thread_safe
+    pub fn new() -> Self {
+        Self {
+            hulls: [],
+            vertices: [],
+            face_normals: [],
+            face_d: [],
+            face_vert_offset: [],
+            face_vert_count: [],
+            face_indices: [],
+            edge_a: [],
+            edge_b: [],
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn hull_count(&self) -> usize {
+        usize(self.hulls.len)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn is_valid(&self, hull_index: u32) -> bool {
+        hull_index != INVALID_INDEX && usize(hull_index) < usize(self.hulls.len)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn get(&self, hull_index: u32) -> ConvexHull {
+        if !self.is_valid(hull_index) {
+            return ConvexHull::empty()
+        }
+        self.hulls[hull_index]
+    }
+
+    // Add a closed convex polyhedral mesh. Computes outward face normals, plane offsets,
+    // unique edges, AABB, bounding radius, and exact signed-tetrahedron mass properties.
+    @thread_safe
+    pub fn add_hull(&mut self, verts: &[]Vec3, face_indices: &[]u32, face_sizes: &[]u32) -> u32 {
+        n_verts := usize(verts.len)
+        n_faces := usize(face_sizes.len)
+        if n_verts < usize(4) || n_faces < usize(4) {
+            return INVALID_INDEX
+        }
+
+        // Validate vertices and compute AABB, bounding radius, and vertex average.
+        mut v_min := verts[0]
+        mut v_max := verts[0]
+        mut avg := Vec3::zero()
+        mut max_r_sq := f32(0.0)
+        for i in 0..n_verts {
+            v := verts[i]
+            if !is_finite_vec3(v) {
+                return INVALID_INDEX
+            }
+            v_min = v_min.min(v)
+            v_max = v_max.max(v)
+            avg = avg.add(v)
+            r2 := v.length_sq()
+            if r2 > max_r_sq {
+                max_r_sq = r2
+            }
+        }
+        avg = avg.scale(f32(1.0) / f32(n_verts))
+
+        // Validate total face index count.
+        mut total_indices := usize(0)
+        for fi in 0..n_faces {
+            sz := usize(face_sizes[fi])
+            if sz < usize(3) {
+                return INVALID_INDEX
+            }
+            total_indices = total_indices + sz
+        }
+        if total_indices > usize(face_indices.len) {
+            return INVALID_INDEX
+        }
+        for ii in 0..total_indices {
+            if usize(face_indices[ii]) >= n_verts {
+                return INVALID_INDEX
+            }
+        }
+
+        // Pre-validate that at least 4 faces are non-degenerate before mutating arena arrays.
+        mut pre_cursor := usize(0)
+        mut valid_face_count := u32(0)
+        for fi in 0..n_faces {
+            sz := usize(face_sizes[fi])
+            mut nn := Vec3::zero()
+            for j in 0..sz {
+                vc := verts[face_indices[pre_cursor + j]]
+                vn := verts[face_indices[pre_cursor + ((j + usize(1)) % sz)]]
+                nn = Vec3::new(
+                    nn.x + (vc.y - vn.y) * (vc.z + vn.z),
+                    nn.y + (vc.z - vn.z) * (vc.x + vn.x),
+                    nn.z + (vc.x - vn.x) * (vc.y + vn.y),
+                )
+            }
+            if nn.length() > f32(1.0e-12) {
+                valid_face_count = valid_face_count + u32(1)
+            }
+            pre_cursor = pre_cursor + sz
+        }
+        if valid_face_count < u32(4) {
+            return INVALID_INDEX
+        }
+
+        vert_offset := u32(self.vertices.len)
+        face_offset := u32(self.face_normals.len)
+        index_offset := u32(self.face_indices.len)
+        edge_offset := u32(self.edge_a.len)
+
+        for i in 0..n_verts {
+            self.vertices.push(verts[i])
+        }
+
+        // Append faces with outward-oriented Newell normals.
+        mut cursor := usize(0)
+        mut written_faces := u32(0)
+        mut written_indices := u32(0)
+        mut written_edges := u32(0)
+
+        for fi in 0..n_faces {
+            sz := usize(face_sizes[fi])
+            mut f_center := Vec3::zero()
+            mut nn := Vec3::zero()
+            for j in 0..sz {
+                idx_curr := face_indices[cursor + j]
+                idx_next := face_indices[cursor + ((j + usize(1)) % sz)]
+                vc := verts[idx_curr]
+                vn := verts[idx_next]
+                f_center = f_center.add(vc)
+                nn = Vec3::new(
+                    nn.x + (vc.y - vn.y) * (vc.z + vn.z),
+                    nn.y + (vc.z - vn.z) * (vc.x + vn.x),
+                    nn.z + (vc.x - vn.x) * (vc.y + vn.y),
+                )
+            }
+            f_center = f_center.scale(f32(1.0) / f32(sz))
+            n_len := nn.length()
+            if n_len <= f32(1.0e-12) {
+                cursor = cursor + sz
+                continue
+            }
+            mut normal := nn.scale(f32(1.0) / n_len)
+            mut flip := false
+            if normal.dot(f_center.sub(avg)) < f32(0.0) {
+                normal = normal.neg()
+                flip = true
+            }
+            v0 := verts[face_indices[cursor]]
+            d := normal.dot(v0)
+
+            local_idx_start := u32(self.face_indices.len)
+            if flip {
+                mut j := sz
+                while j > usize(0) {
+                    j = j - usize(1)
+                    self.face_indices.push(face_indices[cursor + j])
+                }
+            } else {
+                for j in 0..sz {
+                    self.face_indices.push(face_indices[cursor + j])
+                }
+            }
+
+            // Collect unique undirected edges from this face.
+            for j in 0..sz {
+                ia := self.face_indices[usize(local_idx_start) + j]
+                ib := self.face_indices[usize(local_idx_start) + ((j + usize(1)) % sz)]
+                ea := if ia <= ib { ia } else { ib }
+                eb := if ia <= ib { ib } else { ia }
+                if ea == eb {
+                    continue
+                }
+                mut exists := false
+                for ei in 0..usize(written_edges) {
+                    if self.edge_a[usize(edge_offset) + ei] == ea &&
+                        self.edge_b[usize(edge_offset) + ei] == eb
+                    {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    self.edge_a.push(ea)
+                    self.edge_b.push(eb)
+                    written_edges = written_edges + u32(1)
+                }
+            }
+
+            self.face_normals.push(normal)
+            self.face_d.push(d)
+            self.face_vert_offset.push(local_idx_start)
+            self.face_vert_count.push(u32(sz))
+            written_faces = written_faces + u32(1)
+            written_indices = written_indices + u32(sz)
+            cursor = cursor + sz
+        }
+
+        if written_faces < u32(4) {
+            return INVALID_INDEX
+        }
+
+        // Exact polyhedral volume, center of mass, and inertia tensor (unit density).
+        p_ref := avg
+        mut vol6_sum := f32(0.0)
+        mut com_sum := Vec3::zero()
+        mut cxx := f32(0.0)
+        mut cyy := f32(0.0)
+        mut czz := f32(0.0)
+        mut cxy := f32(0.0)
+        mut cxz := f32(0.0)
+        mut cyz := f32(0.0)
+
+        for fi in 0..usize(written_faces) {
+            f_off := usize(self.face_vert_offset[usize(face_offset) + fi])
+            f_cnt := usize(self.face_vert_count[usize(face_offset) + fi])
+            i0 := self.face_indices[f_off]
+            d0 := verts[i0].sub(p_ref)
+            mut j := usize(1)
+            while j + usize(1) < f_cnt {
+                i1 := self.face_indices[f_off + j]
+                i2 := self.face_indices[f_off + j + usize(1)]
+                d1 := verts[i1].sub(p_ref)
+                d2 := verts[i2].sub(p_ref)
+                v6 := d0.dot(d1.cross(d2))
+                vol6_sum = vol6_sum + v6
+                com_sum = com_sum.add(d0.add(d1).add(d2).scale(v6))
+
+                sx := d0.x + d1.x + d2.x
+                sy := d0.y + d1.y + d2.y
+                sz := d0.z + d1.z + d2.z
+
+                cxx = cxx + v6 * (sx * sx + d0.x * d0.x + d1.x * d1.x + d2.x * d2.x)
+                cyy = cyy + v6 * (sy * sy + d0.y * d0.y + d1.y * d1.y + d2.y * d2.y)
+                czz = czz + v6 * (sz * sz + d0.z * d0.z + d1.z * d1.z + d2.z * d2.z)
+                cxy = cxy + v6 * (sx * sy + d0.x * d0.y + d1.x * d1.y + d2.x * d2.y)
+                cxz = cxz + v6 * (sx * sz + d0.x * d0.z + d1.x * d1.z + d2.x * d2.z)
+                cyz = cyz + v6 * (sy * sz + d0.y * d0.z + d1.y * d1.z + d2.y * d2.z)
+                j = j + usize(1)
+            }
+        }
+
+        mut volume := vol6_sum * f32(1.0 / 6.0)
+        mut sign := f32(1.0)
+        if volume < f32(0.0) {
+            volume = -volume
+            sign = f32(-1.0)
+        }
+
+        mut com := avg
+        mut inertia := Mat3::zero()
+        mut inertia_diag := Vec3::zero()
+        if volume > f32(1.0e-12) && is_finite_f32(volume) {
+            r := com_sum.scale(f32(1.0) / (f32(4.0) * vol6_sum))
+            com = p_ref.add(r)
+            inv120 := sign * f32(1.0 / 120.0)
+            ccxx := cxx * inv120 - volume * r.x * r.x
+            ccyy := cyy * inv120 - volume * r.y * r.y
+            cczz := czz * inv120 - volume * r.z * r.z
+            ccxy := cxy * inv120 - volume * r.x * r.y
+            ccxz := cxz * inv120 - volume * r.x * r.z
+            ccyz := cyz * inv120 - volume * r.y * r.z
+
+            ixx := (ccyy + cczz).max(f32(0.0))
+            iyy := (ccxx + cczz).max(f32(0.0))
+            izz := (ccxx + ccyy).max(f32(0.0))
+            ixy := -ccxy
+            ixz := -ccxz
+            iyz := -ccyz
+            inertia = Mat3::from_cols(
+                Vec3::new(ixx, ixy, ixz),
+                Vec3::new(ixy, iyy, iyz),
+                Vec3::new(ixz, iyz, izz),
+            )
+            inertia_diag = Vec3::new(ixx, iyy, izz)
+        }
+
+        hull_idx := u32(self.hulls.len)
+        self.hulls.push(ConvexHull {
+            vert_offset: vert_offset,
+            vert_count: u32(n_verts),
+            face_offset: face_offset,
+            face_count: written_faces,
+            index_offset: index_offset,
+            index_count: written_indices,
+            edge_offset: edge_offset,
+            edge_count: written_edges,
+            local_min: v_min,
+            local_max: v_max,
+            com: com,
+            volume: volume,
+            bounding_radius: max_r_sq.sqrt(),
+            inertia_tensor: inertia,
+            inertia_diag: inertia_diag,
+        })
+        hull_idx
+    }
+
+    @thread_safe
+    pub fn hull_from_box(&mut self, half_extents: Vec3) -> u32 {
+        if !is_finite_vec3(half_extents) ||
+            half_extents.x <= f32(0.0) ||
+            half_extents.y <= f32(0.0) ||
+            half_extents.z <= f32(0.0)
+        {
+            return INVALID_INDEX
+        }
+        hx := half_extents.x
+        hy := half_extents.y
+        hz := half_extents.z
+        verts: []Vec3 = [
+            Vec3::new(-hx, -hy, -hz),
+            Vec3::new(hx, -hy, -hz),
+            Vec3::new(hx, hy, -hz),
+            Vec3::new(-hx, hy, -hz),
+            Vec3::new(-hx, -hy, hz),
+            Vec3::new(hx, -hy, hz),
+            Vec3::new(hx, hy, hz),
+            Vec3::new(-hx, hy, hz),
+        ]
+        face_indices: []u32 = [
+            u32(1), u32(2), u32(6), u32(5), // +X
+            u32(0), u32(4), u32(7), u32(3), // -X
+            u32(3), u32(7), u32(6), u32(2), // +Y
+            u32(0), u32(1), u32(5), u32(4), // -Y
+            u32(4), u32(5), u32(6), u32(7), // +Z
+            u32(0), u32(3), u32(2), u32(1), // -Z
+        ]
+        face_sizes: []u32 = [u32(4), u32(4), u32(4), u32(4), u32(4), u32(4)]
+        self.add_hull(&verts, &face_indices, &face_sizes)
+    }
+
+    @thread_safe
+    pub fn hull_from_tetrahedron(&mut self, v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> u32 {
+        if !is_finite_vec3(v0) || !is_finite_vec3(v1) || !is_finite_vec3(v2) || !is_finite_vec3(v3) {
+            return INVALID_INDEX
+        }
+        vol6 := v1.sub(v0).dot(v2.sub(v0).cross(v3.sub(v0))).abs()
+        if vol6 <= f32(1.0e-10) {
+            return INVALID_INDEX
+        }
+        verts: []Vec3 = [v0, v1, v2, v3]
+        face_indices: []u32 = [
+            u32(0), u32(2), u32(1),
+            u32(0), u32(1), u32(3),
+            u32(1), u32(2), u32(3),
+            u32(2), u32(0), u32(3),
+        ]
+        face_sizes: []u32 = [u32(3), u32(3), u32(3), u32(3)]
+        self.add_hull(&verts, &face_indices, &face_sizes)
+    }
+
+    @thread_safe
+    pub fn hull_from_octahedron(&mut self, rx: f32, ry: f32, rz: f32) -> u32 {
+        if !is_finite_f32(rx) || !is_finite_f32(ry) || !is_finite_f32(rz) ||
+            rx <= f32(0.0) || ry <= f32(0.0) || rz <= f32(0.0)
+        {
+            return INVALID_INDEX
+        }
+        verts: []Vec3 = [
+            Vec3::new(rx, f32(0.0), f32(0.0)),
+            Vec3::new(-rx, f32(0.0), f32(0.0)),
+            Vec3::new(f32(0.0), ry, f32(0.0)),
+            Vec3::new(f32(0.0), -ry, f32(0.0)),
+            Vec3::new(f32(0.0), f32(0.0), rz),
+            Vec3::new(f32(0.0), f32(0.0), -rz),
+        ]
+        face_indices: []u32 = [
+            u32(0), u32(2), u32(4),
+            u32(4), u32(2), u32(1),
+            u32(1), u32(2), u32(5),
+            u32(5), u32(2), u32(0),
+            u32(4), u32(3), u32(0),
+            u32(1), u32(3), u32(4),
+            u32(5), u32(3), u32(1),
+            u32(0), u32(3), u32(5),
+        ]
+        face_sizes: []u32 = [u32(3), u32(3), u32(3), u32(3), u32(3), u32(3), u32(3), u32(3)]
+        self.add_hull(&verts, &face_indices, &face_sizes)
+    }
+
+    // Incremental 3D Quickhull from arbitrary point cloud with coplanar face merging.
+    // Returns INVALID_INDEX for degenerate clouds (< 4 unique, collinear, or coplanar points).
+    @thread_safe
+    pub fn hull_from_points(&mut self, points: &[]Vec3) -> u32 {
+        n_in := usize(points.len)
+        if n_in < usize(4) {
+            return INVALID_INDEX
+        }
+
+        // Compute scale for relative tolerances.
+        mut bmin := Vec3::zero()
+        mut bmax := Vec3::zero()
+        mut has_any := false
+        for i in 0..n_in {
+            p := points[i]
+            if !is_finite_vec3(p) {
+                continue
+            }
+            if !has_any {
+                bmin = p
+                bmax = p
+                has_any = true
+            } else {
+                bmin = bmin.min(p)
+                bmax = bmax.max(p)
+            }
+        }
+        if !has_any {
+            return INVALID_INDEX
+        }
+        ext := bmax.sub(bmin)
+        scale := ext.x.max(ext.y).max(ext.z).max(f32(1.0))
+        dup_eps_sq := (f32(1.0e-5) * scale) * (f32(1.0e-5) * scale)
+        plane_eps := f32(1.0e-5) * scale
+
+        // Deduplicate finite points.
+        mut pts: []Vec3 = []
+        for i in 0..n_in {
+            p := points[i]
+            if !is_finite_vec3(p) {
+                continue
+            }
+            mut dup := false
+            for j in 0..usize(pts.len) {
+                if p.distance_sq(pts[j]) <= dup_eps_sq {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                pts.push(p)
+            }
+        }
+        n_pts := usize(pts.len)
+        if n_pts < usize(4) {
+            return INVALID_INDEX
+        }
+
+        // Step 1: pick 2 farthest points among the 6 axis extremes.
+        mut ext_idx: [usize; 6] = [usize(0); 6]
+        for i in 1..n_pts {
+            p := pts[i]
+            if p.x < pts[ext_idx[0]].x { ext_idx[0] = i }
+            if p.x > pts[ext_idx[1]].x { ext_idx[1] = i }
+            if p.y < pts[ext_idx[2]].y { ext_idx[2] = i }
+            if p.y > pts[ext_idx[3]].y { ext_idx[3] = i }
+            if p.z < pts[ext_idx[4]].z { ext_idx[4] = i }
+            if p.z > pts[ext_idx[5]].z { ext_idx[5] = i }
+        }
+        mut i0 := ext_idx[0]
+        mut i1 := ext_idx[1]
+        mut best_d2 := f32(-1.0)
+        for a in 0..usize(6) {
+            for b in (a + usize(1))..usize(6) {
+                d2 := pts[ext_idx[a]].distance_sq(pts[ext_idx[b]])
+                if d2 > best_d2 {
+                    best_d2 = d2
+                    i0 = ext_idx[a]
+                    i1 = ext_idx[b]
+                }
+            }
+        }
+        if best_d2 <= dup_eps_sq {
+            return INVALID_INDEX
+        }
+
+        // Step 2: pick point farthest from line (i0, i1).
+        p0 := pts[i0]
+        line_dir := pts[i1].sub(p0)
+        line_len_sq := line_dir.length_sq()
+        mut i2 := usize(0)
+        mut best_line_d2 := f32(-1.0)
+        for i in 0..n_pts {
+            if i == i0 || i == i1 { continue }
+            c := pts[i].sub(p0).cross(line_dir)
+            d2 := c.length_sq() / line_len_sq
+            if d2 > best_line_d2 {
+                best_line_d2 = d2
+                i2 = i
+            }
+        }
+        if best_line_d2 <= dup_eps_sq {
+            return INVALID_INDEX
+        }
+
+        // Step 3: pick point farthest from plane (i0, i1, i2).
+        n_tri := safe_normalize_or(pts[i1].sub(p0).cross(pts[i2].sub(p0)), Vec3::zero())
+        if n_tri.length_sq() <= f32(0.5) {
+            return INVALID_INDEX
+        }
+        mut i3 := usize(0)
+        mut best_plane_d := f32(-1.0)
+        for i in 0..n_pts {
+            if i == i0 || i == i1 || i == i2 { continue }
+            d := pts[i].sub(p0).dot(n_tri).abs()
+            if d > best_plane_d {
+                best_plane_d = d
+                i3 = i
+            }
+        }
+        if best_plane_d <= plane_eps {
+            return INVALID_INDEX
+        }
+
+        center := p0.add(pts[i1]).add(pts[i2]).add(pts[i3]).scale(f32(0.25))
+
+        // Parallel flat face buffers for incremental hull.
+        mut fa: []u32 = []
+        mut fb: []u32 = []
+        mut fc: []u32 = []
+        mut fn_arr: []Vec3 = []
+        mut fd_arr: []f32 = []
+        mut f_alive: []u8 = []
+
+        // Helper inline sequence to push 4 oriented seed faces.
+        seed_a: [usize; 4] = [i0, i0, i1, i2]
+        seed_b: [usize; 4] = [i2, i1, i2, i0]
+        seed_c: [usize; 4] = [i1, i3, i3, i3]
+        for s in 0..usize(4) {
+            mut va := seed_a[s]
+            mut vb := seed_b[s]
+            mut vc := seed_c[s]
+            mut n := safe_normalize_or(pts[vb].sub(pts[va]).cross(pts[vc].sub(pts[va])), Vec3::unit_y())
+            mut d := n.dot(pts[va])
+            if n.dot(center) > d {
+                tmp := vb
+                vb = vc
+                vc = tmp
+                n = n.neg()
+                d = -d
+            }
+            fa.push(u32(va))
+            fb.push(u32(vb))
+            fc.push(u32(vc))
+            fn_arr.push(n)
+            fd_arr.push(d)
+            f_alive.push(u8(1))
+        }
+
+        mut used: []u8 = []
+        for i in 0..n_pts {
+            used.push(u8(0))
+        }
+        used[i0] = u8(1)
+        used[i1] = u8(1)
+        used[i2] = u8(1)
+        used[i3] = u8(1)
+
+        for _step in 0..n_pts {
+            n_f := usize(f_alive.len)
+            // Select farthest unused point outside any alive face.
+            mut best_p := INVALID_INDEX
+            mut best_dist := plane_eps
+            for pi in 0..n_pts {
+                if used[pi] != u8(0) { continue }
+                p := pts[pi]
+                mut max_fd := f32(0.0)
+                for fi in 0..n_f {
+                    if f_alive[fi] == u8(0) { continue }
+                    sd := fn_arr[fi].dot(p) - fd_arr[fi]
+                    if sd > max_fd {
+                        max_fd = sd
+                    }
+                }
+                if max_fd > best_dist {
+                    best_dist = max_fd
+                    best_p = u32(pi)
+                }
+            }
+            if best_p == INVALID_INDEX {
+                break
+            }
+            used[best_p] = u8(1)
+            p := pts[best_p]
+
+            // Collect visible faces.
+            mut vis_faces: []usize = []
+            mut edge_u: []u32 = []
+            mut edge_v: []u32 = []
+            for fi in 0..n_f {
+                if f_alive[fi] == u8(0) { continue }
+                if fn_arr[fi].dot(p) - fd_arr[fi] > plane_eps {
+                    vis_faces.push(fi)
+                    a := fa[fi]
+                    b := fb[fi]
+                    c := fc[fi]
+                    edge_u.push(a); edge_v.push(b)
+                    edge_u.push(b); edge_v.push(c)
+                    edge_u.push(c); edge_v.push(a)
+                }
+            }
+            if usize(vis_faces.len) == usize(0) {
+                continue
+            }
+
+            // Extract horizon edges: directed edges (u, v) whose reverse (v, u) is not in visible set.
+            n_ve := usize(edge_u.len)
+            mut hor_u: []u32 = []
+            mut hor_v: []u32 = []
+            for ei in 0..n_ve {
+                u := edge_u[ei]
+                v := edge_v[ei]
+                mut shared := false
+                for ej in 0..n_ve {
+                    if edge_u[ej] == v && edge_v[ej] == u {
+                        shared = true
+                        break
+                    }
+                }
+                if !shared {
+                    hor_u.push(u)
+                    hor_v.push(v)
+                }
+            }
+            if usize(hor_u.len) < usize(3) {
+                continue
+            }
+
+            // Validate new faces before committing.
+            mut valid_expansion := true
+            mut new_a: []u32 = []
+            mut new_b: []u32 = []
+            mut new_c: []u32 = []
+            mut new_n: []Vec3 = []
+            mut new_d: []f32 = []
+            for hi in 0..usize(hor_u.len) {
+                mut va := hor_u[hi]
+                mut vb := hor_v[hi]
+                vc := best_p
+                cr := pts[vb].sub(pts[va]).cross(pts[vc].sub(pts[va]))
+                cl2 := cr.length_sq()
+                if cl2 <= f32(1.0e-14) * scale * scale {
+                    valid_expansion = false
+                    break
+                }
+                mut n := cr.scale(f32(1.0) / cl2.sqrt())
+                mut d := n.dot(pts[va])
+                if n.dot(center) > d {
+                    tmp := va
+                    va = vb
+                    vb = tmp
+                    n = n.neg()
+                    d = -d
+                }
+                new_a.push(va)
+                new_b.push(vb)
+                new_c.push(vc)
+                new_n.push(n)
+                new_d.push(d)
+            }
+            if !valid_expansion {
+                continue
+            }
+
+            // Commit expansion.
+            for vi in 0..usize(vis_faces.len) {
+                f_alive[vis_faces[vi]] = u8(0)
+            }
+            for ni in 0..usize(new_a.len) {
+                fa.push(new_a[ni])
+                fb.push(new_b[ni])
+                fc.push(new_c[ni])
+                fn_arr.push(new_n[ni])
+                fd_arr.push(new_d[ni])
+                f_alive.push(u8(1))
+            }
+        }
+
+        // Collect alive faces and merge coplanar face clusters into convex polygons.
+        n_total_f := usize(f_alive.len)
+        mut visited: []u8 = []
+        for fi in 0..n_total_f {
+            visited.push(u8(0))
+        }
+
+        mut out_indices_raw: []u32 = []
+        mut out_sizes: []u32 = []
+        coplanar_d_eps := plane_eps * f32(2.0)
+
+        for fi in 0..n_total_f {
+            if f_alive[fi] == u8(0) || visited[fi] != u8(0) { continue }
+            ref_n := fn_arr[fi]
+            ref_d := fd_arr[fi]
+
+            mut cluster: []usize = []
+            for fj in fi..n_total_f {
+                if f_alive[fj] == u8(0) || visited[fj] != u8(0) { continue }
+                if fn_arr[fj].dot(ref_n) > f32(0.9999) && (fd_arr[fj] - ref_d).abs() <= coplanar_d_eps {
+                    cluster.push(fj)
+                    visited[fj] = u8(1)
+                }
+            }
+
+            if usize(cluster.len) == usize(1) {
+                idx := cluster[0]
+                out_indices_raw.push(fa[idx])
+                out_indices_raw.push(fb[idx])
+                out_indices_raw.push(fc[idx])
+                out_sizes.push(u32(3))
+            } else {
+                // Collect directed edges of cluster and cancel internal shared edges.
+                mut ce_u: []u32 = []
+                mut ce_v: []u32 = []
+                for ci in 0..usize(cluster.len) {
+                    idx := cluster[ci]
+                    a := fa[idx]; b := fb[idx]; c := fc[idx]
+                    ce_u.push(a); ce_v.push(b)
+                    ce_u.push(b); ce_v.push(c)
+                    ce_u.push(c); ce_v.push(a)
+                }
+                n_ce := usize(ce_u.len)
+                mut bu: []u32 = []
+                mut bv: []u32 = []
+                for ei in 0..n_ce {
+                    u := ce_u[ei]; v := ce_v[ei]
+                    mut shared := false
+                    for ej in 0..n_ce {
+                        if ce_u[ej] == v && ce_v[ej] == u {
+                            shared = true
+                            break
+                        }
+                    }
+                    if !shared {
+                        bu.push(u)
+                        bv.push(v)
+                    }
+                }
+                n_b := usize(bu.len)
+                mut merged_ok := false
+                if n_b >= usize(3) {
+                    mut loop_v: []u32 = []
+                    mut used_e: []u8 = []
+                    for bi in 0..n_b {
+                        used_e.push(u8(0))
+                    }
+                    start_v := bu[0]
+                    mut curr_v := bv[0]
+                    loop_v.push(start_v)
+                    used_e[0] = u8(1)
+                    mut steps := usize(1)
+                    while steps < n_b && curr_v != start_v {
+                        mut found := false
+                        for bi in 0..n_b {
+                            if used_e[bi] == u8(0) && bu[bi] == curr_v {
+                                loop_v.push(curr_v)
+                                used_e[bi] = u8(1)
+                                curr_v = bv[bi]
+                                found = true
+                                break
+                            }
+                        }
+                        if !found { break }
+                        steps = steps + usize(1)
+                    }
+                    if curr_v == start_v && usize(loop_v.len) == n_b {
+                        for li in 0..n_b {
+                            out_indices_raw.push(loop_v[li])
+                        }
+                        out_sizes.push(u32(n_b))
+                        merged_ok = true
+                    }
+                }
+                if !merged_ok {
+                    for ci in 0..usize(cluster.len) {
+                        idx := cluster[ci]
+                        out_indices_raw.push(fa[idx])
+                        out_indices_raw.push(fb[idx])
+                        out_indices_raw.push(fc[idx])
+                        out_sizes.push(u32(3))
+                    }
+                }
+            }
+        }
+
+        // Compact surviving unique vertices.
+        mut remap: []u32 = []
+        for i in 0..n_pts {
+            remap.push(INVALID_INDEX)
+        }
+        mut out_verts: []Vec3 = []
+        mut out_indices: []u32 = []
+        for ii in 0..usize(out_indices_raw.len) {
+            old_v := out_indices_raw[ii]
+            mut nv := remap[old_v]
+            if nv == INVALID_INDEX {
+                nv = u32(out_verts.len)
+                remap[old_v] = nv
+                out_verts.push(pts[old_v])
+            }
+            out_indices.push(nv)
+        }
+
+        self.add_hull(&out_verts, &out_indices, &out_sizes)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn support_local(&self, hull_index: u32, dir: Vec3) -> (Vec3, u32) {
+        if !self.is_valid(hull_index) {
+            return (Vec3::zero(), u32(0))
+        }
+        h := self.hulls[hull_index]
+        start := usize(h.vert_offset)
+        cnt := usize(h.vert_count)
+        mut best_i := usize(0)
+        mut best_p := self.vertices[start]
+        mut best_d := best_p.dot(dir)
+        for i in 1..cnt {
+            v := self.vertices[start + i]
+            d := v.dot(dir)
+            if d > best_d {
+                best_d = d
+                best_p = v
+                best_i = i
+            }
+        }
+        (best_p, u32(best_i))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn support_world(&self, hull_index: u32, xf: &Transform, dir: Vec3) -> (Vec3, u32) {
+        ld := xf.inverse_transform_dir(dir)
+        (lp, lid) := self.support_local(hull_index, ld)
+        (xf.transform_point(lp), lid)
+    }
+
+    // Exact tight world AABB via 6 local support queries.
+    @thread_safe
+    pub fn world_aabb(&self, hull_index: u32, xf: &Transform) -> Aabb {
+        if !self.is_valid(hull_index) {
+            one := Vec3::one()
+            return Aabb::from_vec3(xf.pos.sub(one), xf.pos.add(one))
+        }
+        rot := xf.rot.normalize_or_identity()
+        inv := rot.conjugate()
+        lx := inv.rotate_vec3(Vec3::unit_x())
+        ly := inv.rotate_vec3(Vec3::unit_y())
+        lz := inv.rotate_vec3(Vec3::unit_z())
+        (px_max, _) := self.support_local(hull_index, lx)
+        (px_min, _) := self.support_local(hull_index, lx.neg())
+        (py_max, _) := self.support_local(hull_index, ly)
+        (py_min, _) := self.support_local(hull_index, ly.neg())
+        (pz_max, _) := self.support_local(hull_index, lz)
+        (pz_min, _) := self.support_local(hull_index, lz.neg())
+
+        wx_min := rot.rotate_vec3(px_min).x + xf.pos.x
+        wx_max := rot.rotate_vec3(px_max).x + xf.pos.x
+        wy_min := rot.rotate_vec3(py_min).y + xf.pos.y
+        wy_max := rot.rotate_vec3(py_max).y + xf.pos.y
+        wz_min := rot.rotate_vec3(pz_min).z + xf.pos.z
+        wz_max := rot.rotate_vec3(pz_max).z + xf.pos.z
+        Aabb::from_vec3(Vec3::new(wx_min, wy_min, wz_min), Vec3::new(wx_max, wy_max, wz_max))
+    }
+
+    // Returns (volume, center_of_mass, unit_density_inertia_tensor).
+    @inline(always)
+    @thread_safe
+    pub fn compute_mass_props(&self, hull_index: u32) -> (f32, Vec3, Mat3) {
+        if !self.is_valid(hull_index) {
+            return (f32(0.0), Vec3::zero(), Mat3::zero())
+        }
+        h := self.hulls[hull_index]
+        (h.volume, h.com, h.inertia_tensor)
+    }
+
+    // Returns (mass, center_of_mass, diagonal_inertia) scaled by density.
+    @inline(always)
+    @thread_safe
+    pub fn compute_mass_props_scaled(&self, hull_index: u32, density: f32) -> (f32, Vec3, Vec3) {
+        if !self.is_valid(hull_index) {
+            return (f32(0.0), Vec3::zero(), Vec3::zero())
+        }
+        h := self.hulls[hull_index]
+        (h.volume * density, h.com, h.inertia_diag.scale(density))
+    }
+
+    @thread_safe
+    fn get_face_world(&self, hull_index: u32, face_local_idx: usize, xf: &Transform) -> PolyFace {
+        h := self.hulls[hull_index]
+        fi := usize(h.face_offset) + face_local_idx
+        v_base := usize(h.vert_offset)
+        i_off := usize(self.face_vert_offset[fi])
+        cnt := usize(self.face_vert_count[fi])
+        mut pf := PolyFace::empty()
+        pf.normal = safe_normalize_or(xf.transform_dir(self.face_normals[fi]), Vec3::unit_y())
+        pf.face_index = u32(face_local_idx)
+        n_copy := if cnt < MAX_FACE_VERTS { cnt } else { MAX_FACE_VERTS }
+        pf.count = n_copy
+        for k in 0..n_copy {
+            vid := self.face_indices[i_off + k]
+            pf.verts[k] = xf.transform_point(self.vertices[v_base + usize(vid)])
+            pf.vert_ids[k] = vid
+        }
+        if n_copy > usize(0) {
+            pf.d = pf.normal.dot(pf.verts[0])
+        }
+        pf
+    }
+
+    @thread_safe
+    fn best_face_for_dir(&self, hull_index: u32, xf: &Transform, world_dir: Vec3) -> (usize, f32) {
+        h := self.hulls[hull_index]
+        ld := xf.inverse_transform_dir(world_dir)
+        f_off := usize(h.face_offset)
+        f_cnt := usize(h.face_count)
+        mut best_i := usize(0)
+        mut best_dot := self.face_normals[f_off].dot(ld)
+        for i in 1..f_cnt {
+            d := self.face_normals[f_off + i].dot(ld)
+            if d > best_dot {
+                best_dot = d
+                best_i = i
+            }
+        }
+        (best_i, best_dot)
+    }
+}
+
+// ---- Exact Closest-Point Primitives (Ericson RTCD Ch. 5.1) ----
+
+@inline(always)
+@thread_safe
+fn closest_point_segment(p: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
+    ab := b.sub(a)
+    denom := ab.length_sq()
+    if denom <= f32(1.0e-18) {
+        return (f32(1.0), f32(0.0))
+    }
+    t := (p.sub(a).dot(ab) / denom).clamp(f32(0.0), f32(1.0))
+    (f32(1.0) - t, t)
+}
+
+@thread_safe
+fn closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f32, f32, f32) {
+    ab := b.sub(a)
+    ac := c.sub(a)
+    ap := p.sub(a)
+    d1 := ab.dot(ap)
+    d2 := ac.dot(ap)
+    if d1 <= f32(0.0) && d2 <= f32(0.0) {
+        return (f32(1.0), f32(0.0), f32(0.0))
+    }
+
+    bp := p.sub(b)
+    d3 := ab.dot(bp)
+    d4 := ac.dot(bp)
+    if d3 >= f32(0.0) && d4 <= d3 {
+        return (f32(0.0), f32(1.0), f32(0.0))
+    }
+
+    vc := d1 * d4 - d3 * d2
+    if vc <= f32(0.0) && d1 >= f32(0.0) && d3 <= f32(0.0) {
+        denom := d1 - d3
+        v := if denom.abs() > f32(1.0e-18) { d1 / denom } else { f32(0.0) }
+        return (f32(1.0) - v, v, f32(0.0))
+    }
+
+    cp := p.sub(c)
+    d5 := ab.dot(cp)
+    d6 := ac.dot(cp)
+    if d6 >= f32(0.0) && d5 <= d6 {
+        return (f32(0.0), f32(0.0), f32(1.0))
+    }
+
+    vb := d5 * d2 - d1 * d6
+    if vb <= f32(0.0) && d2 >= f32(0.0) && d6 <= f32(0.0) {
+        denom := d2 - d6
+        w := if denom.abs() > f32(1.0e-18) { d2 / denom } else { f32(0.0) }
+        return (f32(1.0) - w, f32(0.0), w)
+    }
+
+    va := d3 * d6 - d5 * d4
+    if va <= f32(0.0) && (d4 - d3) >= f32(0.0) && (d5 - d6) >= f32(0.0) {
+        denom := (d4 - d3) + (d5 - d6)
+        w := if denom.abs() > f32(1.0e-18) { (d4 - d3) / denom } else { f32(0.0) }
+        return (f32(0.0), f32(1.0) - w, w)
+    }
+
+    sum := va + vb + vc
+    if sum.abs() <= f32(1.0e-18) {
+        return (f32(1.0 / 3.0), f32(1.0 / 3.0), f32(1.0 / 3.0))
+    }
+    inv := f32(1.0) / sum
+    v := vb * inv
+    w := vc * inv
+    (f32(1.0) - v - w, v, w)
+}
+
+@inline(always)
+@thread_safe
+fn barycentric_on_triangle_plane(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f32, f32, f32) {
+    v0 := b.sub(a)
+    v1 := c.sub(a)
+    v2 := p.sub(a)
+    d00 := v0.dot(v0)
+    d01 := v0.dot(v1)
+    d11 := v1.dot(v1)
+    d20 := v2.dot(v0)
+    d21 := v2.dot(v1)
+    denom := d00 * d11 - d01 * d01
+    if denom.abs() <= f32(1.0e-18) || !is_finite_f32(denom) {
+        return closest_point_triangle(p, a, b, c)
+    }
+    inv := f32(1.0) / denom
+    mut v := (d11 * d20 - d01 * d21) * inv
+    mut w := (d00 * d21 - d01 * d20) * inv
+    mut u := f32(1.0) - v - w
+    if u < f32(-0.01) || v < f32(-0.01) || w < f32(-0.01) {
+        return closest_point_triangle(p, a, b, c)
+    }
+    u = u.max(f32(0.0))
+    v = v.max(f32(0.0))
+    w = w.max(f32(0.0))
+    s := u + v + w
+    if s > f32(1.0e-18) {
+        is := f32(1.0) / s
+        return (u * is, v * is, w * is)
+    }
+    (f32(1.0 / 3.0), f32(1.0 / 3.0), f32(1.0 / 3.0))
+}
+
+@inline(always)
+@thread_safe
+fn origin_outside_of_plane(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> (bool, bool) {
+    n := b.sub(a).cross(c.sub(a))
+    sign_p := a.neg().dot(n)
+    sign_d := d.sub(a).dot(n)
+    if sign_d.abs() <= f32(1.0e-14) {
+        return (true, true) // degenerate plane
+    }
+    (sign_p * sign_d < f32(0.0), false)
+}
+
+// Reduces simplex in place to minimal feature supporting the closest point to origin.
+// Returns (contains_origin, closest_point, witness_a, witness_b).
+@thread_safe
+fn solve_simplex(s: &mut Simplex) -> (bool, Vec3, Vec3, Vec3) {
+    if s.count == usize(0) {
+        return (false, Vec3::zero(), Vec3::zero(), Vec3::zero())
+    }
+    if s.count == usize(1) {
+        v0 := s.verts[0]
+        return (v0.p.length_sq() <= EPS_SQ, v0.p, v0.a, v0.b)
+    }
+    if s.count == usize(2) {
+        v0 := s.verts[0]
+        v1 := s.verts[1]
+        (u, v) := closest_point_segment(Vec3::zero(), v0.p, v1.p)
+        cp := v0.p.scale(u).add(v1.p.scale(v))
+        ca := v0.a.scale(u).add(v1.a.scale(v))
+        cb := v0.b.scale(u).add(v1.b.scale(v))
+        if u <= f32(0.0) {
+            s.verts[0] = v1
+            s.count = usize(1)
+        } else if v <= f32(0.0) {
+            s.count = usize(1)
+        }
+        return (cp.length_sq() <= EPS_SQ, cp, ca, cb)
+    }
+    if s.count == usize(3) {
+        v0 := s.verts[0]
+        v1 := s.verts[1]
+        v2 := s.verts[2]
+        (u, v, w) := closest_point_triangle(Vec3::zero(), v0.p, v1.p, v2.p)
+        cp := v0.p.scale(u).add(v1.p.scale(v)).add(v2.p.scale(w))
+        ca := v0.a.scale(u).add(v1.a.scale(v)).add(v2.a.scale(w))
+        cb := v0.b.scale(u).add(v1.b.scale(v)).add(v2.b.scale(w))
+        mut keep: usize = usize(0)
+        if u > f32(0.0) {
+            s.verts[keep] = v0
+            keep = keep + usize(1)
+        }
+        if v > f32(0.0) {
+            s.verts[keep] = v1
+            keep = keep + usize(1)
+        }
+        if w > f32(0.0) {
+            s.verts[keep] = v2
+            keep = keep + usize(1)
+        }
+        if keep > usize(0) {
+            s.count = keep
+        }
+        return (cp.length_sq() <= EPS_SQ, cp, ca, cb)
+    }
+
+    // 4-simplex (tetrahedron).
+    v0 := s.verts[0]
+    v1 := s.verts[1]
+    v2 := s.verts[2]
+    v3 := s.verts[3]
+
+    (out0, deg0) := origin_outside_of_plane(v0.p, v1.p, v2.p, v3.p)
+    (out1, deg1) := origin_outside_of_plane(v0.p, v2.p, v3.p, v1.p)
+    (out2, deg2) := origin_outside_of_plane(v0.p, v3.p, v1.p, v2.p)
+    (out3, deg3) := origin_outside_of_plane(v1.p, v3.p, v2.p, v0.p)
+
+    any_deg := deg0 || deg1 || deg2 || deg3
+    if !any_deg && !out0 && !out1 && !out2 && !out3 {
+        return (true, Vec3::zero(), v0.a, v0.b)
+    }
+
+    // Pick closest exterior (or degenerate) face.
+    mut best_d2 := f32(3.4e38)
+    mut best_cp := v0.p
+    mut best_ca := v0.a
+    mut best_cb := v0.b
+    mut best_k: usize = usize(1)
+    mut b0 := v0
+    mut b1 := v1
+    mut b2 := v2
+
+    f_idx0: [usize; 4] = [usize(0), usize(0), usize(0), usize(1)]
+    f_idx1: [usize; 4] = [usize(1), usize(2), usize(3), usize(3)]
+    f_idx2: [usize; 4] = [usize(2), usize(3), usize(1), usize(2)]
+    f_out: [bool; 4] = [out0, out1, out2, out3]
+
+    for fi in 0..usize(4) {
+        if !any_deg && !f_out[fi] {
+            continue
+        }
+        a := s.verts[f_idx0[fi]]
+        b := s.verts[f_idx1[fi]]
+        c := s.verts[f_idx2[fi]]
+        (u, v, w) := closest_point_triangle(Vec3::zero(), a.p, b.p, c.p)
+        cp := a.p.scale(u).add(b.p.scale(v)).add(c.p.scale(w))
+        d2 := cp.length_sq()
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_cp = cp
+            best_ca = a.a.scale(u).add(b.a.scale(v)).add(c.a.scale(w))
+            best_cb = a.b.scale(u).add(b.b.scale(v)).add(c.b.scale(w))
+            mut k := usize(0)
+            if u > f32(0.0) { b0 = a; k = k + usize(1) }
+            if v > f32(0.0) {
+                if k == usize(0) { b0 = b } else { b1 = b }
+                k = k + usize(1)
+            }
+            if w > f32(0.0) {
+                if k == usize(0) { b0 = c } else if k == usize(1) { b1 = c } else { b2 = c }
+                k = k + usize(1)
+            }
+            best_k = if k > usize(0) { k } else { usize(1) }
+        }
+    }
+
+    s.verts[0] = b0
+    s.verts[1] = b1
+    s.verts[2] = b2
+    s.count = best_k
+    (best_d2 <= EPS_SQ, best_cp, best_ca, best_cb)
+}
+
+@inline(always)
+@thread_safe
+fn simplex_contains_point(s: &Simplex, p: Vec3, tol_sq: f32) -> bool {
+    for i in 0..s.count {
+        if s.verts[i].p.distance_sq(p) <= tol_sq {
+            return true
+        }
+    }
+    false
+}
+
+// ---- GJK Core (Zero Allocation) ----
+
+@thread_safe
+fn gjk_core(
+    sa: &SupportShape,
+    sb: &SupportShape,
+    hulls: &ConvexHullStore,
+    init_dir: Vec3,
+    early_exit_intersect: bool,
+) -> (bool, Simplex, Vec3, Vec3, Vec3, u32) {
+    mut dir := if is_finite_vec3(init_dir) && init_dir.length_sq() > f32(1.0e-12) {
+        init_dir
+    } else {
+        delta := sb.pos.sub(sa.pos)
+        if delta.length_sq() > f32(1.0e-12) { delta } else { Vec3::unit_x() }
+    }
+
+    mut s := Simplex::empty()
+    mut v_first := support_minkowski(sa, sb, hulls, dir)
+    s.verts[0] = v_first
+    s.count = usize(1)
+
+    mut best_v := v_first.p
+    mut best_a := v_first.a
+    mut best_b := v_first.b
+    mut best_d2 := best_v.length_sq()
+    if best_d2 <= EPS_SQ {
+        return (true, s, Vec3::zero(), best_a, best_b, u32(1))
+    }
+    dir = best_v.neg()
+
+    mut iter := u32(0)
+    for _step in 0..GJK_MAX_ITERS {
+        iter = iter + u32(1)
+        w := support_minkowski(sa, sb, hulls, dir)
+
+        // Strict separating plane test for boolean intersection mode.
+        if early_exit_intersect && w.p.dot(dir) < f32(0.0) {
+            return (false, s, best_v, best_a, best_b, iter)
+        }
+
+        // Gilbert gap termination for distance mode (scaled relative to best_d2 so shallow
+        // overlaps with small best_d2 never falsely exit early).
+        w_dot := w.p.dot(best_v)
+        gap := best_d2 - w_dot
+        tol := GJK_TOL * best_d2 + f32(1.0e-12)
+        if !early_exit_intersect && gap <= tol {
+            return (false, s, best_v, best_a, best_b, iter)
+        }
+        if simplex_contains_point(&s, w.p, f32(1.0e-12) * best_d2) {
+            return (best_d2 <= EPS_SQ, s, best_v, best_a, best_b, iter)
+        }
+
+        if s.count >= usize(4) {
+            return (best_d2 <= EPS_SQ, s, best_v, best_a, best_b, iter)
+        }
+        s.verts[s.count] = w
+        s.count = s.count + usize(1)
+
+        (hit, cp, ca, cb) := solve_simplex(&mut s)
+        if hit {
+            return (true, s, Vec3::zero(), ca, cb, iter)
+        }
+
+        d2 := cp.length_sq()
+        if !is_finite_f32(d2) {
+            return (false, s, best_v, best_a, best_b, iter)
+        }
+        if !early_exit_intersect && d2 >= best_d2 - f32(1.0e-10) * best_d2 {
+            return (false, s, best_v, best_a, best_b, iter)
+        }
+        best_v = cp
+        best_a = ca
+        best_b = cb
+        best_d2 = d2
+        if best_d2 <= EPS_SQ {
+            return (true, s, Vec3::zero(), best_a, best_b, iter)
+        }
+        dir = best_v.neg()
+    }
+
+    (best_d2 <= EPS_SQ, s, best_v, best_a, best_b, iter)
+}
+
+@thread_safe
+pub fn gjk_intersect(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    hulls: &ConvexHullStore,
+    init_dir: Vec3,
+) -> bool {
+    sa := support_shape_from(shape_a, xf_a)
+    sb := support_shape_from(shape_b, xf_b)
+    sum_r := sa.margin + sb.margin
+    if sum_r <= f32(0.0) {
+        (hit, _, _, _, _, _) := gjk_core(&sa, &sb, hulls, init_dir, true)
+        return hit
+    }
+    (hit, _, best_v, _, _, _) := gjk_core(&sa, &sb, hulls, init_dir, false)
+    if hit {
+        return true
+    }
+    best_v.length_sq() <= sum_r * sum_r
+}
+
+@thread_safe
+pub fn gjk_distance(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    hulls: &ConvexHullStore,
+    init_dir: Vec3,
+) -> GjkDistanceResult {
+    sa := support_shape_from(shape_a, xf_a)
+    sb := support_shape_from(shape_b, xf_b)
+    (core_hit, _, best_v, ca, cb, iters) := gjk_core(&sa, &sb, hulls, init_dir, false)
+    sum_r := sa.margin + sb.margin
+    fallback_n := safe_normalize_or(sb.pos.sub(sa.pos), Vec3::unit_y())
+    if core_hit {
+        return GjkDistanceResult {
+            intersecting: true,
+            distance: f32(0.0),
+            point_a: ca,
+            point_b: cb,
+            normal: fallback_n,
+            iterations: iters,
+        }
+    }
+    core_dist := best_v.length()
+    // best_v = point_a - point_b, so normal A -> B is -best_v normalized.
+    n := if core_dist > f32(1.0e-12) {
+        best_v.scale(f32(-1.0) / core_dist)
+    } else {
+        fallback_n
+    }
+    pa := ca.add(n.scale(sa.margin))
+    pb := cb.sub(n.scale(sb.margin))
+    if core_dist <= sum_r {
+        return GjkDistanceResult {
+            intersecting: true,
+            distance: f32(0.0),
+            point_a: pa,
+            point_b: pb,
+            normal: n,
+            iterations: iters,
+        }
+    }
+    GjkDistanceResult {
+        intersecting: false,
+        distance: core_dist - sum_r,
+        point_a: pa,
+        point_b: pb,
+        normal: n,
+        iterations: iters,
+    }
+}
+
+// ---- EPA (Zero-Allocation Fixed-Capacity Stack Buffers) ----
+
+@inline(always)
+@thread_safe
+fn make_epa_face(
+    verts: &[SimplexVert; 64],
+    ia: u32,
+    ib: u32,
+    ic: u32,
+    interior: Vec3,
+) -> (EpaFace, bool) {
+    va := verts[ia].p
+    vb := verts[ib].p
+    vc := verts[ic].p
+    cr := vb.sub(va).cross(vc.sub(va))
+    l2 := cr.length_sq()
+    if l2 <= f32(1.0e-16) || !is_finite_f32(l2) {
+        return (EpaFace::zero(), false)
+    }
+    mut a := ia
+    mut b := ib
+    mut c := ic
+    mut n := cr.scale(f32(1.0) / l2.sqrt())
+    mut d := n.dot(va)
+    // Ensure outward winding relative to interior centroid.
+    if n.dot(interior) > d {
+        tmp := b
+        b = c
+        c = tmp
+        n = n.neg()
+        d = -d
+    }
+    (EpaFace { a: a, b: b, c: c, normal: n, dist: d, alive: u8(1) }, true)
+}
+
+// Expands a 1-, 2-, or 3-simplex touching origin into a non-degenerate 4-simplex.
+// Returns (true, tet) if successful, or (false, s) with fallback tangent normal if flat/degenerate.
+@thread_safe
+fn blow_up_simplex(
+    sa: &SupportShape,
+    sb: &SupportShape,
+    hulls: &ConvexHullStore,
+    s_in: &Simplex,
+) -> (bool, Simplex, Vec3) {
+    mut s := * s_in
+    axes: [Vec3; 6] = [
+        Vec3::unit_x(),
+        Vec3::unit_y(),
+        Vec3::unit_z(),
+        Vec3::unit_x().neg(),
+        Vec3::unit_y().neg(),
+        Vec3::unit_z().neg(),
+    ]
+
+    if s.count == usize(0) {
+        s.verts[0] = support_minkowski(sa, sb, hulls, Vec3::unit_x())
+        s.count = usize(1)
+    }
+
+    if s.count == usize(1) {
+        v0 := s.verts[0].p
+        mut best_d2 := f32(-1.0)
+        mut best_v := s.verts[0]
+        for i in 0..usize(6) {
+            cand := support_minkowski(sa, sb, hulls, axes[i])
+            d2 := cand.p.distance_sq(v0)
+            if d2 > best_d2 {
+                best_d2 = d2
+                best_v = cand
+            }
+        }
+        if best_d2 <= f32(1.0e-12) {
+            return (false, s, safe_normalize_or(sb.pos.sub(sa.pos), Vec3::unit_y()))
+        }
+        s.verts[1] = best_v
+        s.count = usize(2)
+    }
+
+    if s.count == usize(2) {
+        v0 := s.verts[0].p
+        line := s.verts[1].p.sub(v0)
+        l_dir := safe_normalize_or(line, Vec3::unit_x())
+        u := any_ortho_unit(l_dir)
+        v := l_dir.cross(u)
+        dirs: [Vec3; 4] = [u, u.neg(), v, v.neg()]
+        mut best_d2 := f32(-1.0)
+        mut best_w := s.verts[0]
+        for i in 0..usize(4) {
+            cand := support_minkowski(sa, sb, hulls, dirs[i])
+            d2 := cand.p.sub(v0).cross(l_dir).length_sq()
+            if d2 > best_d2 {
+                best_d2 = d2
+                best_w = cand
+            }
+        }
+        if best_d2 <= f32(1.0e-12) {
+            return (false, s, safe_normalize_or(sb.pos.sub(sa.pos), u))
+        }
+        s.verts[2] = best_w
+        s.count = usize(3)
+    }
+
+    if s.count == usize(3) {
+        v0 := s.verts[0].p
+        n := safe_normalize_or(s.verts[1].p.sub(v0).cross(s.verts[2].p.sub(v0)), Vec3::unit_y())
+        cp := support_minkowski(sa, sb, hulls, n)
+        cm := support_minkowski(sa, sb, hulls, n.neg())
+        dp := cp.p.sub(v0).dot(n).abs()
+        dm := cm.p.sub(v0).dot(n).abs()
+        if dp >= dm && dp > f32(1.0e-6) {
+            s.verts[3] = cp
+            s.count = usize(4)
+        } else if dm > f32(1.0e-6) {
+            s.verts[3] = cm
+            s.count = usize(4)
+        } else {
+            // Flat Minkowski difference along n -> tangent contact.
+            fn_dir := if n.dot(sb.pos.sub(sa.pos)) >= f32(0.0) { n } else { n.neg() }
+            return (false, s, fn_dir)
+        }
+    }
+
+    // Verify tetrahedron volume is non-zero.
+    vol6 := s.verts[1].p.sub(s.verts[0].p)
+        .dot(s.verts[2].p.sub(s.verts[0].p).cross(s.verts[3].p.sub(s.verts[0].p)))
+        .abs()
+    if vol6 <= f32(1.0e-12) {
+        n := safe_normalize_or(
+            s.verts[1].p.sub(s.verts[0].p).cross(s.verts[2].p.sub(s.verts[0].p)),
+            Vec3::unit_y(),
+        )
+        fn_dir := if n.dot(sb.pos.sub(sa.pos)) >= f32(0.0) { n } else { n.neg() }
+        return (false, s, fn_dir)
+    }
+
+    (true, s, Vec3::unit_y())
+}
+
+@thread_safe
+fn epa_from_simplex(
+    sa: &SupportShape,
+    sb: &SupportShape,
+    hulls: &ConvexHullStore,
+    s_in: &Simplex,
+) -> EpaResult {
+    fallback_n := safe_normalize_or(sb.pos.sub(sa.pos), Vec3::unit_y())
+    sum_r := sa.margin + sb.margin
+
+    (ok, tet, flat_n) := blow_up_simplex(sa, sb, hulls, s_in)
+    if !ok {
+        (pa, _) := support_shape_world(sa, hulls, flat_n)
+        (pb, _) := support_shape_world(sb, hulls, flat_n.neg())
+        return EpaResult {
+            valid: true,
+            depth: sum_r.max(f32(0.0)),
+            normal: flat_n,
+            point_a: pa.add(flat_n.scale(sa.margin)),
+            point_b: pb.sub(flat_n.scale(sb.margin)),
+            iterations: u32(0),
+        }
+    }
+
+    mut verts: [SimplexVert; 64] = [SimplexVert::zero(); 64]
+    verts[0] = tet.verts[0]
+    verts[1] = tet.verts[1]
+    verts[2] = tet.verts[2]
+    verts[3] = tet.verts[3]
+    mut vert_count := usize(4)
+
+    interior := verts[0].p.add(verts[1].p).add(verts[2].p).add(verts[3].p).scale(f32(0.25))
+
+    mut faces: [EpaFace; 128] = [EpaFace::zero(); 128]
+    mut face_count := usize(0)
+
+    (f0, ok0) := make_epa_face(&verts, u32(0), u32(1), u32(2), interior)
+    (f1, ok1) := make_epa_face(&verts, u32(0), u32(2), u32(3), interior)
+    (f2, ok2) := make_epa_face(&verts, u32(0), u32(3), u32(1), interior)
+    (f3, ok3) := make_epa_face(&verts, u32(1), u32(3), u32(2), interior)
+    if !ok0 || !ok1 || !ok2 || !ok3 {
+        return EpaResult {
+            valid: true,
+            depth: sum_r.max(f32(0.0)),
+            normal: fallback_n,
+            point_a: sa.pos.add(fallback_n.scale(sa.margin)),
+            point_b: sb.pos.sub(fallback_n.scale(sb.margin)),
+            iterations: u32(0),
+        }
+    }
+    faces[0] = f0
+    faces[1] = f1
+    faces[2] = f2
+    faces[3] = f3
+    face_count = usize(4)
+
+    mut edges: [EpaEdge; 128] = [EpaEdge::zero(); 128]
+    mut vis_idx: [usize; 128] = [usize(0); 128]
+
+    mut best_face := usize(0)
+    mut iters := u32(0)
+
+    for _step in 0..EPA_MAX_ITERS {
+        iters = iters + u32(1)
+        // Find closest alive face to origin.
+        mut min_dist := f32(3.4e38)
+        mut found_alive := false
+        for fi in 0..face_count {
+            if faces[fi].alive == u8(0) { continue }
+            if faces[fi].dist < min_dist {
+                min_dist = faces[fi].dist
+                best_face = fi
+                found_alive = true
+            }
+        }
+        if !found_alive {
+            break
+        }
+
+        bf := faces[best_face]
+        p_vert := support_minkowski(sa, sb, hulls, bf.normal)
+        s_dist := p_vert.p.dot(bf.normal)
+        tol := EPA_TOL * f32(1.0).max(bf.dist.abs())
+        if s_dist - bf.dist <= tol {
+            break
+        }
+        if vert_count >= EPA_MAX_VERTS {
+            break
+        }
+
+        // Duplicate vertex guard.
+        mut is_dup := false
+        dup_tol := f32(1.0e-12) * f32(1.0).max(bf.dist * bf.dist)
+        for vi in 0..vert_count {
+            if verts[vi].p.distance_sq(p_vert.p) <= dup_tol {
+                is_dup = true
+                break
+            }
+        }
+        if is_dup {
+            break
+        }
+
+        // Mark visible faces and build unique horizon edge list by cancelling opposite pairs.
+        mut vis_count := usize(0)
+        mut edge_count := usize(0)
+        vis_eps := f32(1.0e-6) * f32(1.0).max(bf.dist.abs())
+        mut overflow := false
+
+        for fi in 0..face_count {
+            if faces[fi].alive == u8(0) { continue }
+            if fi == best_face || faces[fi].normal.dot(p_vert.p) - faces[fi].dist > vis_eps {
+                vis_idx[vis_count] = fi
+                vis_count = vis_count + usize(1)
+
+                ea_arr: [u32; 3] = [faces[fi].a, faces[fi].b, faces[fi].c]
+                eb_arr: [u32; 3] = [faces[fi].b, faces[fi].c, faces[fi].a]
+                for ek in 0..usize(3) {
+                    u := ea_arr[ek]
+                    v := eb_arr[ek]
+                    // Cancel opposite edge if already present.
+                    mut cancelled := false
+                    for ei in 0..edge_count {
+                        if edges[ei].a == v && edges[ei].b == u {
+                            edge_count = edge_count - usize(1)
+                            edges[ei] = edges[edge_count]
+                            cancelled = true
+                            break
+                        }
+                    }
+                    if !cancelled {
+                        if edge_count >= EPA_MAX_EDGES {
+                            overflow = true
+                            break
+                        }
+                        edges[edge_count] = EpaEdge { a: u, b: v }
+                        edge_count = edge_count + usize(1)
+                    }
+                }
+                if overflow { break }
+            }
+        }
+
+        if overflow || edge_count < usize(3) || face_count + edge_count > EPA_MAX_FACES {
+            break
+        }
+
+        // Validate new faces before committing removal of visible faces.
+        new_vi := u32(vert_count)
+        verts[vert_count] = p_vert
+        mut new_faces_ok := true
+        for ei in 0..edge_count {
+            (nf, nf_ok) := make_epa_face(&verts, edges[ei].a, edges[ei].b, new_vi, interior)
+            if !nf_ok {
+                new_faces_ok = false
+                break
+            }
+            faces[face_count + ei] = nf
+        }
+        if !new_faces_ok {
+            break
+        }
+
+        // Commit expansion.
+        vert_count = vert_count + usize(1)
+        for vi in 0..vis_count {
+            faces[vis_idx[vi]].alive = u8(0)
+        }
+        face_count = face_count + edge_count
+    }
+
+    bf := faces[best_face]
+    mut n := bf.normal
+    if !is_finite_vec3(n) || n.length_sq() <= f32(0.5) {
+        n = fallback_n
+    }
+    depth_core := if is_finite_f32(bf.dist) { bf.dist.max(f32(0.0)) } else { f32(0.0) }
+    proj := n.scale(depth_core)
+    va := verts[bf.a]
+    vb := verts[bf.b]
+    vc := verts[bf.c]
+    (u, v, w) := barycentric_on_triangle_plane(proj, va.p, vb.p, vc.p)
+    core_a := va.a.scale(u).add(vb.a.scale(v)).add(vc.a.scale(w))
+    core_b := va.b.scale(u).add(vb.b.scale(v)).add(vc.b.scale(w))
+
+    EpaResult {
+        valid: true,
+        depth: depth_core + sum_r,
+        normal: n,
+        point_a: core_a.add(n.scale(sa.margin)),
+        point_b: core_b.sub(n.scale(sb.margin)),
+        iterations: iters,
+    }
+}
+
+@thread_safe
+pub fn epa_penetration(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    hulls: &ConvexHullStore,
+    init_dir: Vec3,
+) -> EpaResult {
+    sa := support_shape_from(shape_a, xf_a)
+    sb := support_shape_from(shape_b, xf_b)
+    sum_r := sa.margin + sb.margin
+    (core_hit, s, best_v, ca, cb, iters) := gjk_core(&sa, &sb, hulls, init_dir, false)
+    if !core_hit {
+        core_dist := best_v.length()
+        if core_dist > sum_r {
+            return EpaResult {
+                valid: false,
+                depth: f32(0.0),
+                normal: Vec3::unit_y(),
+                point_a: Vec3::zero(),
+                point_b: Vec3::zero(),
+                iterations: iters,
+            }
+        }
+        fallback_n := safe_normalize_or(sb.pos.sub(sa.pos), Vec3::unit_y())
+        n := if core_dist > f32(1.0e-12) { best_v.scale(f32(-1.0) / core_dist) } else { fallback_n }
+        return EpaResult {
+            valid: true,
+            depth: (sum_r - core_dist).max(f32(0.0)),
+            normal: n,
+            point_a: ca.add(n.scale(sa.margin)),
+            point_b: cb.sub(n.scale(sb.margin)),
+            iterations: iters,
+        }
+    }
+    epa_from_simplex(&sa, &sb, hulls, &s)
+}
+
+// ---- Reference/Incident Face Sutherland-Hodgman Manifold Clipping ----
+
+@thread_safe
+fn get_box_face_world(xf: &Transform, he: Vec3, face_idx: usize) -> PolyFace {
+    mut pf := PolyFace::empty()
+    pf.face_index = u32(face_idx)
+    pf.count = usize(4)
+    hx := he.x; hy := he.y; hz := he.z
+
+    mut ln := Vec3::unit_x()
+    mut v0 := Vec3::zero()
+    mut v1 := Vec3::zero()
+    mut v2 := Vec3::zero()
+    mut v3 := Vec3::zero()
+    mut id0 := u32(0); mut id1 := u32(0); mut id2 := u32(0); mut id3 := u32(0)
+
+    if face_idx == usize(0) {
+        // +X
+        ln = Vec3::unit_x()
+        v0 = Vec3::new(hx, -hy, -hz); id0 = u32(1)
+        v1 = Vec3::new(hx, hy, -hz); id1 = u32(2)
+        v2 = Vec3::new(hx, hy, hz); id2 = u32(6)
+        v3 = Vec3::new(hx, -hy, hz); id3 = u32(5)
+    } else if face_idx == usize(1) {
+        // -X
+        ln = Vec3::unit_x().neg()
+        v0 = Vec3::new(-hx, -hy, -hz); id0 = u32(0)
+        v1 = Vec3::new(-hx, -hy, hz); id1 = u32(4)
+        v2 = Vec3::new(-hx, hy, hz); id2 = u32(7)
+        v3 = Vec3::new(-hx, hy, -hz); id3 = u32(3)
+    } else if face_idx == usize(2) {
+        // +Y
+        ln = Vec3::unit_y()
+        v0 = Vec3::new(-hx, hy, -hz); id0 = u32(3)
+        v1 = Vec3::new(-hx, hy, hz); id1 = u32(7)
+        v2 = Vec3::new(hx, hy, hz); id2 = u32(6)
+        v3 = Vec3::new(hx, hy, -hz); id3 = u32(2)
+    } else if face_idx == usize(3) {
+        // -Y
+        ln = Vec3::unit_y().neg()
+        v0 = Vec3::new(-hx, -hy, -hz); id0 = u32(0)
+        v1 = Vec3::new(hx, -hy, -hz); id1 = u32(1)
+        v2 = Vec3::new(hx, -hy, hz); id2 = u32(5)
+        v3 = Vec3::new(-hx, -hy, hz); id3 = u32(4)
+    } else if face_idx == usize(4) {
+        // +Z
+        ln = Vec3::unit_z()
+        v0 = Vec3::new(-hx, -hy, hz); id0 = u32(4)
+        v1 = Vec3::new(hx, -hy, hz); id1 = u32(5)
+        v2 = Vec3::new(hx, hy, hz); id2 = u32(6)
+        v3 = Vec3::new(-hx, hy, hz); id3 = u32(7)
+    } else {
+        // -Z
+        ln = Vec3::unit_z().neg()
+        v0 = Vec3::new(-hx, -hy, -hz); id0 = u32(0)
+        v1 = Vec3::new(-hx, hy, -hz); id1 = u32(3)
+        v2 = Vec3::new(hx, hy, -hz); id2 = u32(2)
+        v3 = Vec3::new(hx, -hy, -hz); id3 = u32(1)
+    }
+
+    pf.normal = safe_normalize_or(xf.transform_dir(ln), Vec3::unit_y())
+    pf.verts[0] = xf.transform_point(v0); pf.vert_ids[0] = id0
+    pf.verts[1] = xf.transform_point(v1); pf.vert_ids[1] = id1
+    pf.verts[2] = xf.transform_point(v2); pf.vert_ids[2] = id2
+    pf.verts[3] = xf.transform_point(v3); pf.vert_ids[3] = id3
+    pf.d = pf.normal.dot(pf.verts[0])
+    pf
+}
+
+@thread_safe
+fn best_poly_face(
+    shape: &Shape,
+    xf: &Transform,
+    hulls: &ConvexHullStore,
+    world_dir: Vec3,
+) -> (PolyFace, f32) {
+    k := shape.kind_u8()
+    if k == SHAPE_BOX {
+        ld := xf.inverse_transform_dir(world_dir)
+        ax := ld.x.abs()
+        ay := ld.y.abs()
+        az := ld.z.abs()
+        mut idx := usize(0)
+        mut best := ld.x
+        if ax >= ay && ax >= az {
+            if ld.x >= f32(0.0) { idx = usize(0); best = ld.x } else { idx = usize(1); best = -ld.x }
+        } else if ay >= az {
+            if ld.y >= f32(0.0) { idx = usize(2); best = ld.y } else { idx = usize(3); best = -ld.y }
+        } else {
+            if ld.z >= f32(0.0) { idx = usize(4); best = ld.z } else { idx = usize(5); best = -ld.z }
+        }
+        return (get_box_face_world(xf, shape.half_extents, idx), best)
+    }
+    (fi, bd) := hulls.best_face_for_dir(shape.hull_index, xf, world_dir)
+    (hulls.get_face_world(shape.hull_index, fi, xf), bd)
+}
+
+// Clip polygon against plane: keep points with dot(plane_n, p) <= plane_d.
+@thread_safe
+fn clip_polygon_against_plane(
+    in_verts: &[ClipVert; 16],
+    in_count: usize,
+    out_verts: &mut [ClipVert; 16],
+    plane_n: Vec3,
+    plane_d: f32,
+    edge_tag: u32,
+) -> usize {
+    if in_count == usize(0) {
+        return usize(0)
+    }
+    mut out_count := usize(0)
+    mut prev := in_verts[in_count - usize(1)]
+    mut prev_d := plane_n.dot(prev.p) - plane_d
+
+    for i in 0..in_count {
+        curr := in_verts[i]
+        curr_d := plane_n.dot(curr.p) - plane_d
+        prev_in := prev_d <= f32(1.0e-6)
+        curr_in := curr_d <= f32(1.0e-6)
+
+        if prev_in != curr_in {
+            denom := prev_d - curr_d
+            t := if denom.abs() > f32(1.0e-12) { (prev_d / denom).clamp(f32(0.0), f32(1.0)) } else { f32(0.0) }
+            inter := prev.p.lerp(curr.p, t)
+            if out_count < MAX_CLIP_VERTS {
+                out_verts[out_count] = ClipVert {
+                    p: inter,
+                    feature_id: pack_feature_id(edge_tag, curr.feature_id, prev.feature_id),
+                }
+                out_count = out_count + usize(1)
+            }
+        }
+        if curr_in {
+            if out_count < MAX_CLIP_VERTS {
+                out_verts[out_count] = curr
+                out_count = out_count + usize(1)
+            }
+        }
+        prev = curr
+        prev_d = curr_d
+    }
+    out_count
+}
+
+// Reduce up to MAX_CLIP_VERTS contact candidates to at most 4 maximizing support area.
+@thread_safe
+fn reduce_contacts_to_4(
+    pts: &[Vec3; 16],
+    pens: &[f32; 16],
+    count: usize,
+    normal: Vec3,
+    out_idx: &mut [usize; 4],
+) -> usize {
+    if count <= MAX_MANIFOLD_POINTS {
+        for i in 0..count {
+            out_idx[i] = i
+        }
+        return count
+    }
+
+    // 1. Deepest point.
+    mut i0 := usize(0)
+    mut max_p := pens[0]
+    for i in 1..count {
+        if pens[i] > max_p {
+            max_p = pens[i]
+            i0 = i
+        }
+    }
+
+    // 2. Point farthest from i0.
+    mut i1 := i0
+    mut max_d2 := f32(-1.0)
+    for i in 0..count {
+        d2 := pts[i].distance_sq(pts[i0])
+        if d2 > max_d2 {
+            max_d2 = d2
+            i1 = i
+        }
+    }
+
+    // 3. Point maximizing triangle area with (i0, i1).
+    e01 := pts[i1].sub(pts[i0])
+    mut i2 := i0
+    mut max_a := f32(-1.0)
+    mut best_sa := f32(0.0)
+    for i in 0..count {
+        if i == i0 || i == i1 { continue }
+        sa := e01.cross(pts[i].sub(pts[i0])).dot(normal)
+        aa := sa.abs()
+        if aa > max_a {
+            max_a = aa
+            best_sa = sa
+            i2 = i
+        }
+    }
+
+    // 4. Point maximizing opposite signed area relative to triangle edges.
+    mut i3 := i0
+    mut best_opp := f32(0.0)
+    for i in 0..count {
+        if i == i0 || i == i1 || i == i2 { continue }
+        s0 := pts[i1].sub(pts[i0]).cross(pts[i].sub(pts[i0])).dot(normal)
+        s1 := pts[i2].sub(pts[i1]).cross(pts[i].sub(pts[i1])).dot(normal)
+        s2 := pts[i0].sub(pts[i2]).cross(pts[i].sub(pts[i2])).dot(normal)
+        opp := if best_sa >= f32(0.0) {
+            (-s0).max(-s1).max(-s2)
+        } else {
+            s0.max(s1).max(s2)
+        }
+        if opp > best_opp {
+            best_opp = opp
+            i3 = i
+        }
+    }
+
+    out_idx[0] = i0
+    out_idx[1] = i1
+    mut n_out := usize(2)
+    if i2 != i0 && i2 != i1 {
+        out_idx[n_out] = i2
+        n_out = n_out + usize(1)
+    }
+    if i3 != i0 && i3 != i1 && i3 != i2 && n_out < MAX_MANIFOLD_POINTS {
+        out_idx[n_out] = i3
+        n_out = n_out + usize(1)
+    }
+    n_out
+}
+
+@thread_safe
+fn build_clipped_poly_manifold(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    hulls: &ConvexHullStore,
+    epa: &EpaResult,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    n := epa.normal
+    (face_a, dot_a) := best_poly_face(shape_a, xf_a, hulls, n)
+    (face_b, dot_b) := best_poly_face(shape_b, xf_b, hulls, n.neg())
+
+    // Pure edge-edge contacts: emit exact EPA witness point.
+    if dot_a < f32(0.55) && dot_b < f32(0.55) {
+        out.set_normal(n)
+        out.push_point(ContactPoint::new(
+            epa.point_a,
+            epa.point_b,
+            xf_a.inverse_transform_point(epa.point_a),
+            xf_b.inverse_transform_point(epa.point_b),
+            n,
+            epa.depth,
+            pack_feature_id(face_a.face_index, face_b.face_index, u32(0x3FF)),
+            ))
+        return true
+    }
+
+    // Choose reference face most aligned with EPA normal (slight bias toward A for determinism).
+    ref_is_a := dot_a + f32(0.01) >= dot_b
+    ref_face := if ref_is_a { face_a } else { face_b }
+    inc_face := if ref_is_a { face_b } else { face_a }
+
+    // Populate initial incident polygon buffer.
+    mut buf_a: [ClipVert; 16] = [ClipVert::zero(); 16]
+    mut buf_b: [ClipVert; 16] = [ClipVert::zero(); 16]
+    mut cnt := inc_face.count
+    for i in 0..cnt {
+        buf_a[i] = ClipVert {
+            p: inc_face.verts[i],
+            feature_id: pack_feature_id(ref_face.face_index, inc_face.face_index, inc_face.vert_ids[i]),
+        }
+    }
+
+    // Clip incident polygon against all outward side planes of reference face.
+    mut src_is_a := true
+    for e in 0..ref_face.count {
+        v0 := ref_face.verts[e]
+        v1 := ref_face.verts[(e + usize(1)) % ref_face.count]
+        edge_dir := v1.sub(v0)
+        // For CCW outward reference face, edge_dir x ref_normal points OUTWARD from the face.
+        side_n := safe_normalize_or(edge_dir.cross(ref_face.normal), Vec3::unit_x())
+        side_d := side_n.dot(v0)
+        edge_tag := pack_feature_id(ref_face.face_index, u32(e), u32(1))
+        if src_is_a {
+            cnt = clip_polygon_against_plane(&buf_a, cnt, &mut buf_b, side_n, side_d, edge_tag)
+            src_is_a = false
+        } else {
+            cnt = clip_polygon_against_plane(&buf_b, cnt, &mut buf_a, side_n, side_d, edge_tag)
+            src_is_a = true
+        }
+        if cnt == usize(0) {
+            break
+        }
+    }
+
+    // Keep clipped points on or behind reference plane (within spec_dist).
+    mut cand_p: [Vec3; 16] = [Vec3::zero(); 16]
+    mut cand_pen: [f32; 16] = [f32(0.0); 16]
+    mut cand_id: [u32; 16] = [u32(0); 16]
+    mut cand_cnt := usize(0)
+    min_pen := -spec_dist.max(f32(0.0))
+
+    for i in 0..cnt {
+        cv := if src_is_a { buf_a[i] } else { buf_b[i] }
+        pen := ref_face.d - ref_face.normal.dot(cv.p)
+        if pen >= min_pen && is_finite_f32(pen) {
+            cand_p[cand_cnt] = cv.p
+            cand_pen[cand_cnt] = pen
+            cand_id[cand_cnt] = cv.feature_id
+            cand_cnt = cand_cnt + usize(1)
+        }
+    }
+
+    // Fallback to exact EPA witness point if clipping yielded zero valid points.
+    if cand_cnt == usize(0) {
+        out.set_normal(n)
+        out.push_point(ContactPoint::new(
+            epa.point_a,
+            epa.point_b,
+            xf_a.inverse_transform_point(epa.point_a),
+            xf_b.inverse_transform_point(epa.point_b),
+            n,
+            epa.depth,
+            pack_feature_id(face_a.face_index, face_b.face_index, u32(0x3FE)),
+            ))
+        return true
+    }
+
+    mut sel: [usize; 4] = [usize(0); 4]
+    sel_cnt := reduce_contacts_to_4(&cand_p, &cand_pen, cand_cnt, ref_face.normal, &mut sel)
+
+    out_n := if ref_is_a { ref_face.normal } else { ref_face.normal.neg() }
+    out.set_normal(out_n)
+    mut all_spec := true
+    for i in 0..sel_cnt {
+        k := sel[i]
+        p_inc := cand_p[k]
+        pen := cand_pen[k]
+        if pen >= f32(0.0) {
+            all_spec = false
+        }
+        p_ref := p_inc.add(ref_face.normal.scale(pen))
+        wa := if ref_is_a { p_ref } else { p_inc }
+        wb := if ref_is_a { p_inc } else { p_ref }
+        out.push_point(ContactPoint::new(
+            wa,
+            wb,
+            xf_a.inverse_transform_point(wa),
+            xf_b.inverse_transform_point(wb),
+            out_n,
+            pen,
+            cand_id[k],
+            ))
+    }
+    if all_spec {
+        out.flags = out.flags.bit_or(MANIFOLD_FLAG_SPECULATIVE)
+    }
+    true
+}
+
+// ---- Hull vs Plane Manifold ----
+
+@thread_safe
+fn collide_hull_plane(
+    hull_index: u32,
+    xf_hull: &Transform,
+    plane_shape: &Shape,
+    xf_plane: &Transform,
+    hulls: &ConvexHullStore,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    if !hulls.is_valid(hull_index) {
+        return false
+    }
+    (plane_n, plane_d) := plane_from_transform(plane_shape, xf_plane)
+    // Normal A (hull) -> B (plane) points into the plane (-plane_n).
+    n_ab := plane_n.neg()
+    h := hulls.hulls[hull_index]
+    v_start := usize(h.vert_offset)
+    v_cnt := usize(h.vert_count)
+    sd_limit := spec_dist.max(f32(0.0))
+
+    // Track top 16 closest/deepest vertices.
+    mut cand_p: [Vec3; 16] = [Vec3::zero(); 16]
+    mut cand_pen: [f32; 16] = [f32(0.0); 16]
+    mut cand_id: [u32; 16] = [u32(0); 16]
+    mut cand_cnt := usize(0)
+
+    for i in 0..v_cnt {
+        vw := xf_hull.transform_point(hulls.vertices[v_start + i])
+        sd := plane_n.dot(vw) - plane_d
+        if sd <= sd_limit {
+            pen := -sd
+            if cand_cnt < MAX_CLIP_VERTS {
+                cand_p[cand_cnt] = vw
+                cand_pen[cand_cnt] = pen
+                cand_id[cand_cnt] = u32(i)
+                cand_cnt = cand_cnt + usize(1)
+            } else {
+                // Replace shallowest candidate if this one is deeper.
+                mut min_k := usize(0)
+                mut min_v := cand_pen[0]
+                for j in 1..MAX_CLIP_VERTS {
+                    if cand_pen[j] < min_v {
+                        min_v = cand_pen[j]
+                        min_k = j
+                    }
+                }
+                if pen > min_v {
+                    cand_p[min_k] = vw
+                    cand_pen[min_k] = pen
+                    cand_id[min_k] = u32(i)
+                }
+            }
+        }
+    }
+
+    if cand_cnt == usize(0) {
+        return false
+    }
+
+    mut sel: [usize; 4] = [usize(0); 4]
+    sel_cnt := reduce_contacts_to_4(&cand_p, &cand_pen, cand_cnt, plane_n, &mut sel)
+    out.set_normal(n_ab)
+    mut all_spec := true
+    for i in 0..sel_cnt {
+        k := sel[i]
+        wa := cand_p[k]
+        pen := cand_pen[k]
+        if pen >= f32(0.0) {
+            all_spec = false
+        }
+        wb := wa.add(plane_n.scale(pen))
+        out.push_point(ContactPoint::new(
+            wa,
+            wb,
+            xf_hull.inverse_transform_point(wa),
+            xf_plane.inverse_transform_point(wb),
+            n_ab,
+            pen,
+            cand_id[k],
+            ))
+    }
+    if all_spec {
+        out.flags = out.flags.bit_or(MANIFOLD_FLAG_SPECULATIVE)
+    }
+    true
+}
+
+// ---- Public Narrowphase Entrypoints ----
+
+@thread_safe
+pub fn collide_convex_convex(
+    hull_a: u32,
+    xf_a: &Transform,
+    hull_b: u32,
+    xf_b: &Transform,
+    hulls: &ConvexHullStore,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    sa := Shape::convex_hull(hull_a)
+    sb := Shape::convex_hull(hull_b)
+    collide_convex_shape(&sa, xf_a, &sb, xf_b, hulls, spec_dist, out)
+}
+
+@thread_safe
+pub fn collide_convex_shape(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    hulls: &ConvexHullStore,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    out.count = u32(0)
+    out.flags = out.flags.bit_and(u32(0xFFFFFFFF).bit_xor(MANIFOLD_FLAG_SPECULATIVE))
+    ka := shape_a.kind_u8()
+    kb := shape_b.kind_u8()
+
+    if ka == SHAPE_PLANE && kb == SHAPE_PLANE {
+        return false
+    }
+    if ka == SHAPE_CONVEX_HULL && !hulls.is_valid(shape_a.hull_index) {
+        return false
+    }
+    if kb == SHAPE_CONVEX_HULL && !hulls.is_valid(shape_b.hull_index) {
+        return false
+    }
+    if ka == SHAPE_CONVEX_HULL && kb == SHAPE_PLANE {
+        return collide_hull_plane(shape_a.hull_index, xf_a, shape_b, xf_b, hulls, spec_dist, out)
+    }
+    if ka == SHAPE_PLANE && kb == SHAPE_CONVEX_HULL {
+        hit := collide_hull_plane(shape_b.hull_index, xf_b, shape_a, xf_a, hulls, spec_dist, out)
+        if hit {
+            out.flip()
+        }
+        return hit
+    }
+    if ka == SHAPE_PLANE || kb == SHAPE_PLANE {
+        return false
+    }
+
+    sa := support_shape_from(shape_a, xf_a)
+    sb := support_shape_from(shape_b, xf_b)
+    sum_r := sa.margin + sb.margin
+    init_dir := xf_b.pos.sub(xf_a.pos)
+
+    (core_hit, simplex, best_v, ca, cb, _) := gjk_core(&sa, &sb, hulls, init_dir, false)
+    if !core_hit {
+        core_dist := best_v.length()
+        gap := core_dist - sum_r
+        if gap > spec_dist.max(f32(0.0)) {
+            return false
+        }
+        fallback_n := safe_normalize_or(init_dir, Vec3::unit_y())
+        n := if core_dist > f32(1.0e-12) {
+            best_v.scale(f32(-1.0) / core_dist)
+        } else {
+            fallback_n
+        }
+        wa := ca.add(n.scale(sa.margin))
+        wb := cb.sub(n.scale(sb.margin))
+        pen := -gap
+        out.set_normal(n)
+        if pen < f32(0.0) {
+            out.flags = out.flags.bit_or(MANIFOLD_FLAG_SPECULATIVE)
+        }
+        out.push_point(ContactPoint::new(
+            wa,
+            wb,
+            xf_a.inverse_transform_point(wa),
+            xf_b.inverse_transform_point(wb),
+            n,
+            pen,
+            u32(0),
+            ))
+        return true
+    }
+
+    epa := epa_from_simplex(&sa, &sb, hulls, &simplex)
+    if !epa.valid {
+        return false
+    }
+
+    a_poly := ka == SHAPE_BOX || ka == SHAPE_CONVEX_HULL
+    b_poly := kb == SHAPE_BOX || kb == SHAPE_CONVEX_HULL
+    if a_poly && b_poly {
+        return build_clipped_poly_manifold(shape_a, xf_a, shape_b, xf_b, hulls, &epa, spec_dist, out)
+    }
+
+    out.set_normal(epa.normal)
+    out.push_point(ContactPoint::new(
+        epa.point_a,
+        epa.point_b,
+        xf_a.inverse_transform_point(epa.point_a),
+        xf_b.inverse_transform_point(epa.point_b),
+        epa.normal,
+        epa.depth,
+        u32(0),
+        ))
+    true
+}
+
+// ---- Analytic & General Shape Raycasts ----
+
+// Fast scalar unit-quaternion rotation (avoids out-of-line F32x4::get / sret in hot raycast paths).
+@inline(always)
+@thread_safe
+fn quat_rotate_scalar(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+    tx := f32(2.0) * (qy * vz - qz * vy)
+    ty := f32(2.0) * (qz * vx - qx * vz)
+    tz := f32(2.0) * (qx * vy - qy * vx)
+    (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+}
+
+// Hearn-Baker shifted-origin ray-sphere test (zero catastrophic cancellation at long distances).
+@inline(always)
+@thread_safe
+fn raycast_sphere_unit(
+    center: Vec3,
+    radius: f32,
+    origin: Vec3,
+    d_unit: Vec3,
+    max_dist: f32,
+) -> (bool, f32, Vec3) {
+    if radius < f32(0.0) {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    ocx := origin.x - center.x
+    ocy := origin.y - center.y
+    ocz := origin.z - center.z
+    r2 := radius * radius
+    oc2 := ocx * ocx + ocy * ocy + ocz * ocz
+    if oc2 <= r2 {
+        // Ray starts inside or on sphere surface.
+        n := safe_normalize_or(Vec3::new(ocx, ocy, ocz), d_unit.neg())
+        return (true, f32(0.0), n)
+    }
+    b := ocx * d_unit.x + ocy * d_unit.y + ocz * d_unit.z
+    if b > f32(0.0) {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    // Project center onto ray before squaring perpendicular distance (avoids oc2 - b*b cancellation).
+    px := ocx - d_unit.x * b
+    py := ocy - d_unit.y * b
+    pz := ocz - d_unit.z * b
+    disc := r2 - (px * px + py * py + pz * pz)
+    if disc < f32(0.0) {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    t := -b - disc.sqrt()
+    if t < f32(0.0) || t > max_dist {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    inv_r := if radius > f32(1.0e-8) { f32(1.0) / radius } else { f32(0.0) }
+    n := if inv_r > f32(0.0) {
+        Vec3::new((ocx + d_unit.x * t) * inv_r, (ocy + d_unit.y * t) * inv_r, (ocz + d_unit.z * t) * inv_r)
+    } else {
+        d_unit.neg()
+    }
+    (true, t, n)
+}
+
+@inline(always)
+@thread_safe
+fn raycast_box_local_f32(
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    max_dist: f32,
+) -> (bool, f32, f32, f32, f32) {
+    mut tmin := f32(0.0)
+    mut tmax := max_dist
+    mut hit_axis := i32(0)
+
+    if dx.abs() <= PARALLEL_EPS {
+        if ox < -hx || ox > hx {
+            return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+        }
+    } else {
+        inv := f32(1.0) / dx
+        mut t1 := (-hx - ox) * inv
+        mut t2 := (hx - ox) * inv
+        mut ax := i32(-1)
+        if t1 > t2 {
+            tmp := t1; t1 = t2; t2 = tmp
+            ax = i32(1)
+        }
+        if t1 > tmin { tmin = t1; hit_axis = ax }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax {
+            return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+        }
+    }
+
+    if dy.abs() <= PARALLEL_EPS {
+        if oy < -hy || oy > hy {
+            return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+        }
+    } else {
+        inv := f32(1.0) / dy
+        mut t1 := (-hy - oy) * inv
+        mut t2 := (hy - oy) * inv
+        mut ax := i32(-2)
+        if t1 > t2 {
+            tmp := t1; t1 = t2; t2 = tmp
+            ax = i32(2)
+        }
+        if t1 > tmin { tmin = t1; hit_axis = ax }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax {
+            return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+        }
+    }
+
+    if dz.abs() <= PARALLEL_EPS {
+        if oz < -hz || oz > hz {
+            return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+        }
+    } else {
+        inv := f32(1.0) / dz
+        mut t1 := (-hz - oz) * inv
+        mut t2 := (hz - oz) * inv
+        mut ax := i32(-3)
+        if t1 > t2 {
+            tmp := t1; t1 = t2; t2 = tmp
+            ax = i32(3)
+        }
+        if t1 > tmin { tmin = t1; hit_axis = ax }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax {
+            return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+        }
+    }
+
+    if tmin > max_dist || tmax < f32(0.0) {
+        return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+    }
+
+    if hit_axis == i32(0) {
+        // Ray starts inside box: pick nearest face outward normal.
+        dxp := (hx - ox).abs()
+        dxn := (hx + ox).abs()
+        dyp := (hy - oy).abs()
+        dyn := (hy + oy).abs()
+        dzp := (hz - oz).abs()
+        dzn := (hz + oz).abs()
+        mut min_f := dxp
+        hit_axis = i32(1)
+        if dxn < min_f { min_f = dxn; hit_axis = i32(-1) }
+        if dyp < min_f { min_f = dyp; hit_axis = i32(2) }
+        if dyn < min_f { min_f = dyn; hit_axis = i32(-2) }
+        if dzp < min_f { min_f = dzp; hit_axis = i32(3) }
+        if dzn < min_f { hit_axis = i32(-3) }
+        tmin = f32(0.0)
+    }
+
+    nx := if hit_axis == i32(1) { f32(1.0) } else if hit_axis == i32(-1) { f32(-1.0) } else { f32(0.0) }
+    ny := if hit_axis == i32(2) { f32(1.0) } else if hit_axis == i32(-2) { f32(-1.0) } else { f32(0.0) }
+    nz := if hit_axis == i32(3) { f32(1.0) } else if hit_axis == i32(-3) { f32(-1.0) } else { f32(0.0) }
+    (true, tmin, nx, ny, nz)
+}
+
+// Hearn-Baker shifted-origin ray-capsule test (cylinder + both hemisphere caps, flat scalar locals).
+@inline(always)
+@thread_safe
+fn raycast_capsule_local_f32(
+    radius: f32,
+    hh: f32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    max_dist: f32,
+) -> (bool, f32, f32, f32, f32) {
+    if radius < f32(0.0) {
+        return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0))
+    }
+    r2 := radius * radius
+    cy_clamped := oy.clamp(-hh, hh)
+    iy := oy - cy_clamped
+    if ox * ox + iy * iy + oz * oz <= r2 {
+        n := safe_normalize_or(Vec3::new(ox, iy, oz), Vec3::new(-dx, -dy, -dz))
+        return (true, f32(0.0), n.x, n.y, n.z)
+    }
+
+    mut best_hit := false
+    mut best_t := max_dist
+    mut bnx := f32(0.0)
+    mut bny := f32(1.0)
+    mut bnz := f32(0.0)
+
+    // Infinite cylinder x^2 + z^2 = r^2 clipped to y in [-hh, hh], shifted to closest approach.
+    a := dx * dx + dz * dz
+    if a > f32(1.0e-12) {
+        b := ox * dx + oz * dz
+        if b <= f32(0.0) {
+            inv_a := f32(1.0) / a
+            t_proj := -b * inv_a
+            px := ox + t_proj * dx
+            pz := oz + t_proj * dz
+            disc_r := r2 - (px * px + pz * pz)
+            if disc_r >= f32(0.0) {
+                t := t_proj - (disc_r * inv_a).sqrt()
+                if t >= f32(0.0) && t <= best_t {
+                    hy := oy + t * dy
+                    if hy >= -hh && hy <= hh {
+                        hx := ox + t * dx
+                        hz := oz + t * dz
+                        inv_r := if radius > f32(1.0e-8) { f32(1.0) / radius } else { f32(0.0) }
+                        best_hit = true
+                        best_t = t
+                        if inv_r > f32(0.0) {
+                            bnx = hx * inv_r
+                            bny = f32(0.0)
+                            bnz = hz * inv_r
+                        } else {
+                            bnx = -dx; bny = -dy; bnz = -dz
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Top hemisphere cap (0, +hh, 0) using shifted-origin discriminant.
+    {
+        ocy := oy - hh
+        b := ox * dx + ocy * dy + oz * dz
+        if b <= f32(0.0) {
+            px := ox - dx * b
+            py := ocy - dy * b
+            pz := oz - dz * b
+            disc := r2 - (px * px + py * py + pz * pz)
+            if disc >= f32(0.0) {
+                t := -b - disc.sqrt()
+                if t >= f32(0.0) && (!best_hit || t < best_t) && t <= best_t {
+                    inv_r := if radius > f32(1.0e-8) { f32(1.0) / radius } else { f32(0.0) }
+                    best_hit = true
+                    best_t = t
+                    if inv_r > f32(0.0) {
+                        bnx = (ox + dx * t) * inv_r
+                        bny = (ocy + dy * t) * inv_r
+                        bnz = (oz + dz * t) * inv_r
+                    } else {
+                        bnx = -dx; bny = -dy; bnz = -dz
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom hemisphere cap (0, -hh, 0) using shifted-origin discriminant.
+    {
+        ocy := oy + hh
+        b := ox * dx + ocy * dy + oz * dz
+        if b <= f32(0.0) {
+            px := ox - dx * b
+            py := ocy - dy * b
+            pz := oz - dz * b
+            disc := r2 - (px * px + py * py + pz * pz)
+            if disc >= f32(0.0) {
+                t := -b - disc.sqrt()
+                if t >= f32(0.0) && (!best_hit || t < best_t) && t <= best_t {
+                    inv_r := if radius > f32(1.0e-8) { f32(1.0) / radius } else { f32(0.0) }
+                    best_hit = true
+                    best_t = t
+                    if inv_r > f32(0.0) {
+                        bnx = (ox + dx * t) * inv_r
+                        bny = (ocy + dy * t) * inv_r
+                        bnz = (oz + dz * t) * inv_r
+                    } else {
+                        bnx = -dx; bny = -dy; bnz = -dz
+                    }
+                }
+            }
+        }
+    }
+
+    (best_hit, best_t, bnx, bny, bnz)
+}
+
+@thread_safe
+fn raycast_plane_unit(
+    n_w: Vec3,
+    d_w: f32,
+    origin: Vec3,
+    d_unit: Vec3,
+    max_dist: f32,
+) -> (bool, f32, Vec3) {
+    sd := n_w.dot(origin) - d_w
+    if sd <= f32(0.0) {
+        return (true, f32(0.0), n_w)
+    }
+    denom := n_w.dot(d_unit)
+    if denom >= -PARALLEL_EPS {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    t := -sd / denom
+    if t < f32(0.0) || t > max_dist {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    (true, t, n_w)
+}
+
+// Cyrus-Beck convex hull half-space clipping in local frame.
+@thread_safe
+fn raycast_hull_local(
+    hulls: &ConvexHullStore,
+    hull_index: u32,
+    lo: Vec3,
+    ld: Vec3,
+    max_dist: f32,
+) -> (bool, f32, Vec3) {
+    if !hulls.is_valid(hull_index) {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+    h := hulls.hulls[hull_index]
+    f_off := usize(h.face_offset)
+    f_cnt := usize(h.face_count)
+    mut t_enter := f32(0.0)
+    mut t_exit := max_dist
+    mut hit_n := Vec3::zero()
+
+    for i in 0..f_cnt {
+        n := hulls.face_normals[f_off + i]
+        d := hulls.face_d[f_off + i]
+        num := d - n.dot(lo)
+        den := n.dot(ld)
+        if den.abs() <= PARALLEL_EPS {
+            if num < f32(0.0) {
+                return (false, f32(0.0), Vec3::unit_y())
+            }
+        } else {
+            t := num / den
+            if den < f32(0.0) {
+                if t > t_enter {
+                    t_enter = t
+                    hit_n = n
+                }
+            } else {
+                if t < t_exit {
+                    t_exit = t
+                }
+            }
+            if t_enter > t_exit {
+                return (false, f32(0.0), Vec3::unit_y())
+            }
+        }
+    }
+
+    if t_enter > max_dist {
+        return (false, f32(0.0), Vec3::unit_y())
+    }
+
+    if hit_n.length_sq() <= f32(0.5) {
+        // Ray starts inside hull: return outward normal of nearest face.
+        mut min_slack := f32(3.4e38)
+        for i in 0..f_cnt {
+            n := hulls.face_normals[f_off + i]
+            d := hulls.face_d[f_off + i]
+            slack := d - n.dot(lo)
+            if slack < min_slack {
+                min_slack = slack
+                hit_n = n
+            }
+        }
+        return (true, f32(0.0), safe_normalize_or(hit_n, ld.neg()))
+    }
+
+    (true, t_enter, hit_n)
+}
+
+// Flat-scalar Hearn-Baker ray-sphere test returning hit t (>= 0) or -1.0 on miss.
+@thread_safe
+pub fn raycast_sphere_t(
+    cx: f32, cy: f32, cz: f32, radius: f32,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> f32 {
+    if radius < f32(0.0) { return f32(-1.0) }
+    ocx := ox - cx
+    ocy := oy - cy
+    ocz := oz - cz
+    r2 := radius * radius
+    if ocx * ocx + ocy * ocy + ocz * ocz <= r2 { return f32(0.0) }
+    b := ocx * dx + ocy * dy + ocz * dz
+    if b > f32(0.0) { return f32(-1.0) }
+    px := ocx - dx * b
+    py := ocy - dy * b
+    pz := ocz - dz * b
+    disc := r2 - (px * px + py * py + pz * pz)
+    if disc < f32(0.0) { return f32(-1.0) }
+    t := -b - disc.sqrt()
+    if t < f32(0.0) || t > max_dist { return f32(-1.0) }
+    t
+}
+
+// Flat-scalar local-space ray-box slab test returning hit t (>= 0) or -1.0 on miss.
+@thread_safe
+pub fn raycast_box_t(
+    hx: f32, hy: f32, hz: f32,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> f32 {
+    mut tmin := f32(0.0)
+    mut tmax := max_dist
+    if dx.abs() <= PARALLEL_EPS {
+        if ox < -hx || ox > hx { return f32(-1.0) }
+    } else {
+        inv := f32(1.0) / dx
+        mut t1 := (-hx - ox) * inv
+        mut t2 := (hx - ox) * inv
+        if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp }
+        if t1 > tmin { tmin = t1 }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return f32(-1.0) }
+    }
+    if dy.abs() <= PARALLEL_EPS {
+        if oy < -hy || oy > hy { return f32(-1.0) }
+    } else {
+        inv := f32(1.0) / dy
+        mut t1 := (-hy - oy) * inv
+        mut t2 := (hy - oy) * inv
+        if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp }
+        if t1 > tmin { tmin = t1 }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return f32(-1.0) }
+    }
+    if dz.abs() <= PARALLEL_EPS {
+        if oz < -hz || oz > hz { return f32(-1.0) }
+    } else {
+        inv := f32(1.0) / dz
+        mut t1 := (-hz - oz) * inv
+        mut t2 := (hz - oz) * inv
+        if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp }
+        if t1 > tmin { tmin = t1 }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return f32(-1.0) }
+    }
+    if tmin > max_dist || tmax < f32(0.0) { return f32(-1.0) }
+    tmin
+}
+
+// Flat-scalar local-space Hearn-Baker ray-capsule test returning hit t (>= 0) or -1.0 on miss.
+@thread_safe
+pub fn raycast_capsule_t(
+    radius: f32, hh: f32,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> f32 {
+    if radius < f32(0.0) { return f32(-1.0) }
+    r2 := radius * radius
+    iy := oy - oy.clamp(-hh, hh)
+    if ox * ox + iy * iy + oz * oz <= r2 { return f32(0.0) }
+    mut best_t := max_dist
+    mut found := false
+    a := dx * dx + dz * dz
+    if a > f32(1.0e-12) {
+        b := ox * dx + oz * dz
+        if b <= f32(0.0) {
+            inv_a := f32(1.0) / a
+            t_proj := -b * inv_a
+            px := ox + t_proj * dx
+            pz := oz + t_proj * dz
+            disc_r := r2 - (px * px + pz * pz)
+            if disc_r >= f32(0.0) {
+                t := t_proj - (disc_r * inv_a).sqrt()
+                if t >= f32(0.0) && t <= best_t {
+                    hy := oy + t * dy
+                    if hy >= -hh && hy <= hh {
+                        best_t = t
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+    ocy_t := oy - hh
+    bt := ox * dx + ocy_t * dy + oz * dz
+    if bt <= f32(0.0) {
+        px := ox - dx * bt
+        py := ocy_t - dy * bt
+        pz := oz - dz * bt
+        disc := r2 - (px * px + py * py + pz * pz)
+        if disc >= f32(0.0) {
+            t := -bt - disc.sqrt()
+            if t >= f32(0.0) && t <= best_t {
+                best_t = t
+                found = true
+            }
+        }
+    }
+    ocy_b := oy + hh
+    bb := ox * dx + ocy_b * dy + oz * dz
+    if bb <= f32(0.0) {
+        px := ox - dx * bb
+        py := ocy_b - dy * bb
+        pz := oz - dz * bb
+        disc := r2 - (px * px + py * py + pz * pz)
+        if disc >= f32(0.0) {
+            t := -bb - disc.sqrt()
+            if t >= f32(0.0) && t <= best_t {
+                best_t = t
+                found = true
+            }
+        }
+    }
+    if found { best_t } else { f32(-1.0) }
+}
+
+@thread_safe
+pub fn raycast_shape(
+    shape: &Shape,
+    xf: &Transform,
+    hulls: &ConvexHullStore,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+) -> RaycastHit {
+    ox := origin.x
+    oy := origin.y
+    oz := origin.z
+    dx0 := dir.x
+    dy0 := dir.y
+    dz0 := dir.z
+    d_len_sq := dx0 * dx0 + dy0 * dy0 + dz0 * dz0
+    if !is_finite_f32(ox) || !is_finite_f32(oy) || !is_finite_f32(oz) ||
+        !is_finite_f32(d_len_sq) || !is_finite_f32(max_t) || max_t < f32(0.0) ||
+        d_len_sq <= f32(1.0e-12)
+    {
+        return RaycastHit::miss()
+    }
+    mut inv_len := f32(1.0)
+    mut dx := dx0
+    mut dy := dy0
+    mut dz := dz0
+    mut max_dist := max_t
+    if (d_len_sq - f32(1.0)).abs() > f32(1.0e-5) {
+        d_len := d_len_sq.sqrt()
+        inv_len = f32(1.0) / d_len
+        dx = dx0 * inv_len
+        dy = dy0 * inv_len
+        dz = dz0 * inv_len
+        max_dist = max_t * d_len
+    }
+
+    k := shape.kind_u8()
+    zero := f32(0.0)
+    one := f32(1.0)
+    two := f32(2.0)
+
+    // Fast path: Sphere (0 bl calls, Hearn-Baker shifted origin).
+    if k == SHAPE_SPHERE {
+        rad := shape.radius
+        if rad < zero { return RaycastHit::miss() }
+        ocx := ox - xf.pos.x
+        ocy := oy - xf.pos.y
+        ocz := oz - xf.pos.z
+        r2 := rad * rad
+        oc2 := ocx * ocx + ocy * ocy + ocz * ocz
+        if oc2 <= r2 {
+            mut nx := -dx; mut ny := -dy; mut nz := -dz
+            if oc2 > f32(1.0e-18) {
+                inv_oc := one / oc2.sqrt()
+                nx = ocx * inv_oc; ny = ocy * inv_oc; nz = ocz * inv_oc
+            }
+            return RaycastHit::new(zero, origin, Vec3::new(nx, ny, nz))
+        }
+        b := ocx * dx + ocy * dy + ocz * dz
+        if b > zero { return RaycastHit::miss() }
+        px := ocx - dx * b
+        py := ocy - dy * b
+        pz := ocz - dz * b
+        disc := r2 - (px * px + py * py + pz * pz)
+        if disc < zero { return RaycastHit::miss() }
+        dist := -b - disc.sqrt()
+        if dist < zero || dist > max_dist || !is_finite_f32(dist) {
+            return RaycastHit::miss()
+        }
+        t := dist * inv_len
+        pt := Vec3::new(ox + dx0 * t, oy + dy0 * t, oz + dz0 * t)
+        mut nx := -dx; mut ny := -dy; mut nz := -dz
+        if rad > f32(1.0e-8) {
+            inv_r := one / rad
+            nx = (ocx + dx * dist) * inv_r
+            ny = (ocy + dy * dist) * inv_r
+            nz = (ocz + dz * dist) * inv_r
+        }
+        return RaycastHit::new(t, pt, Vec3::new(nx, ny, nz))
+    }
+
+    // Fast path: Box (OBB) (0 bl calls, flat scalar quat + unrolled slab test).
+    if k == SHAPE_BOX {
+        qv := xf.rot.to_f32x4()
+        qx := qv.get(usize(0))
+        qy := qv.get(usize(1))
+        qz := qv.get(usize(2))
+        qw := qv.get(usize(3))
+        nqx := -qx; nqy := -qy; nqz := -qz
+        rx := ox - xf.pos.x; ry := oy - xf.pos.y; rz := oz - xf.pos.z
+        t0x := two * (nqy * rz - nqz * ry)
+        t0y := two * (nqz * rx - nqx * rz)
+        t0z := two * (nqx * ry - nqy * rx)
+        lox := rx + qw * t0x + (nqy * t0z - nqz * t0y)
+        loy := ry + qw * t0y + (nqz * t0x - nqx * t0z)
+        loz := rz + qw * t0z + (nqx * t0y - nqy * t0x)
+        t1x := two * (nqy * dz - nqz * dy)
+        t1y := two * (nqz * dx - nqx * dz)
+        t1z := two * (nqx * dy - nqy * dx)
+        ldx := dx + qw * t1x + (nqy * t1z - nqz * t1y)
+        ldy := dy + qw * t1y + (nqz * t1x - nqx * t1z)
+        ldz := dz + qw * t1z + (nqx * t1y - nqy * t1x)
+
+        hx := shape.half_extents.x
+        hy := shape.half_extents.y
+        hz := shape.half_extents.z
+        mut tmin := zero
+        mut tmax := max_dist
+        mut hit_axis := i32(0)
+
+        if ldx.abs() <= PARALLEL_EPS {
+            if lox < -hx || lox > hx { return RaycastHit::miss() }
+        } else {
+            inv := one / ldx
+            mut t1 := (-hx - lox) * inv
+            mut t2 := (hx - lox) * inv
+            mut ax := i32(-1)
+            if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp; ax = i32(1) }
+            if t1 > tmin { tmin = t1; hit_axis = ax }
+            if t2 < tmax { tmax = t2 }
+            if tmin > tmax { return RaycastHit::miss() }
+        }
+        if ldy.abs() <= PARALLEL_EPS {
+            if loy < -hy || loy > hy { return RaycastHit::miss() }
+        } else {
+            inv := one / ldy
+            mut t1 := (-hy - loy) * inv
+            mut t2 := (hy - loy) * inv
+            mut ax := i32(-2)
+            if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp; ax = i32(2) }
+            if t1 > tmin { tmin = t1; hit_axis = ax }
+            if t2 < tmax { tmax = t2 }
+            if tmin > tmax { return RaycastHit::miss() }
+        }
+        if ldz.abs() <= PARALLEL_EPS {
+            if loz < -hz || loz > hz { return RaycastHit::miss() }
+        } else {
+            inv := one / ldz
+            mut t1 := (-hz - loz) * inv
+            mut t2 := (hz - loz) * inv
+            mut ax := i32(-3)
+            if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp; ax = i32(3) }
+            if t1 > tmin { tmin = t1; hit_axis = ax }
+            if t2 < tmax { tmax = t2 }
+            if tmin > tmax { return RaycastHit::miss() }
+        }
+        if tmin > max_dist || tmax < zero || !is_finite_f32(tmin) {
+            return RaycastHit::miss()
+        }
+        if hit_axis == i32(0) {
+            dxp := (hx - lox).abs(); dxn := (hx + lox).abs()
+            dyp := (hy - loy).abs(); dyn := (hy + loy).abs()
+            dzp := (hz - loz).abs(); dzn := (hz + loz).abs()
+            mut min_f := dxp
+            hit_axis = i32(1)
+            if dxn < min_f { min_f = dxn; hit_axis = i32(-1) }
+            if dyp < min_f { min_f = dyp; hit_axis = i32(2) }
+            if dyn < min_f { min_f = dyn; hit_axis = i32(-2) }
+            if dzp < min_f { min_f = dzp; hit_axis = i32(3) }
+            if dzn < min_f { hit_axis = i32(-3) }
+            tmin = zero
+        }
+        lnx := if hit_axis == i32(1) { one } else if hit_axis == i32(-1) { -one } else { zero }
+        lny := if hit_axis == i32(2) { one } else if hit_axis == i32(-2) { -one } else { zero }
+        lnz := if hit_axis == i32(3) { one } else if hit_axis == i32(-3) { -one } else { zero }
+        t2x := two * (qy * lnz - qz * lny)
+        t2y := two * (qz * lnx - qx * lnz)
+        t2z := two * (qx * lny - qy * lnx)
+        wnx := lnx + qw * t2x + (qy * t2z - qz * t2y)
+        wny := lny + qw * t2y + (qz * t2x - qx * t2z)
+        wnz := lnz + qw * t2z + (qx * t2y - qy * t2x)
+        t := tmin * inv_len
+        pt := Vec3::new(ox + dx0 * t, oy + dy0 * t, oz + dz0 * t)
+        return RaycastHit::new(t, pt, Vec3::new(wnx, wny, wnz))
+    }
+
+    // Fast path: Capsule (0 bl calls, flat scalar quat + Hearn-Baker cylinder & caps).
+    if k == SHAPE_CAPSULE {
+        rad := shape.radius
+        if rad < zero { return RaycastHit::miss() }
+        hh := shape.half_height.max(zero)
+        qv := xf.rot.to_f32x4()
+        qx := qv.get(usize(0))
+        qy := qv.get(usize(1))
+        qz := qv.get(usize(2))
+        qw := qv.get(usize(3))
+        nqx := -qx; nqy := -qy; nqz := -qz
+        rx := ox - xf.pos.x; ry := oy - xf.pos.y; rz := oz - xf.pos.z
+        t0x := two * (nqy * rz - nqz * ry)
+        t0y := two * (nqz * rx - nqx * rz)
+        t0z := two * (nqx * ry - nqy * rx)
+        lox := rx + qw * t0x + (nqy * t0z - nqz * t0y)
+        loy := ry + qw * t0y + (nqz * t0x - nqx * t0z)
+        loz := rz + qw * t0z + (nqx * t0y - nqy * t0x)
+        t1x := two * (nqy * dz - nqz * dy)
+        t1y := two * (nqz * dx - nqx * dz)
+        t1z := two * (nqx * dy - nqy * dx)
+        ldx := dx + qw * t1x + (nqy * t1z - nqz * t1y)
+        ldy := dy + qw * t1y + (nqz * t1x - nqx * t1z)
+        ldz := dz + qw * t1z + (nqx * t1y - nqy * t1x)
+
+        r2 := rad * rad
+        iy := loy - loy.clamp(-hh, hh)
+        in2 := lox * lox + iy * iy + loz * loz
+        if in2 <= r2 {
+            mut lnx := -ldx; mut lny := -ldy; mut lnz := -ldz
+            if in2 > f32(1.0e-18) {
+                inv_in := one / in2.sqrt()
+                lnx = lox * inv_in; lny = iy * inv_in; lnz = loz * inv_in
+            }
+            t2x := two * (qy * lnz - qz * lny)
+            t2y := two * (qz * lnx - qx * lnz)
+            t2z := two * (qx * lny - qy * lnx)
+            return RaycastHit::new(
+                zero,
+                origin,
+                Vec3::new(
+                    lnx + qw * t2x + (qy * t2z - qz * t2y),
+                    lny + qw * t2y + (qz * t2x - qx * t2z),
+                    lnz + qw * t2z + (qx * t2y - qy * t2x),
+                ),
+            )
+        }
+
+        mut best_hit := false
+        mut best_t := max_dist
+        mut lnx := zero; mut lny := one; mut lnz := zero
+        inv_r := if rad > f32(1.0e-8) { one / rad } else { zero }
+
+        a := ldx * ldx + ldz * ldz
+        if a > f32(1.0e-12) {
+            b := lox * ldx + loz * ldz
+            if b <= zero {
+                inv_a := one / a
+                t_proj := -b * inv_a
+                px := lox + t_proj * ldx
+                pz := loz + t_proj * ldz
+                disc_r := r2 - (px * px + pz * pz)
+                if disc_r >= zero {
+                    dt := t_proj - (disc_r * inv_a).sqrt()
+                    if dt >= zero && dt <= best_t {
+                        hy_hit := loy + dt * ldy
+                        if hy_hit >= -hh && hy_hit <= hh {
+                            best_hit = true
+                            best_t = dt
+                            if inv_r > zero {
+                                lnx = (lox + dt * ldx) * inv_r
+                                lny = zero
+                                lnz = (loz + dt * ldz) * inv_r
+                            } else {
+                                lnx = -ldx; lny = -ldy; lnz = -ldz
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ocy_t := loy - hh
+        bt := lox * ldx + ocy_t * ldy + loz * ldz
+        if bt <= zero {
+            px := lox - ldx * bt
+            py := ocy_t - ldy * bt
+            pz := loz - ldz * bt
+            disc := r2 - (px * px + py * py + pz * pz)
+            if disc >= zero {
+                dt := -bt - disc.sqrt()
+                if dt >= zero && dt <= best_t {
+                    best_hit = true
+                    best_t = dt
+                    if inv_r > zero {
+                        lnx = (lox + ldx * dt) * inv_r
+                        lny = (ocy_t + ldy * dt) * inv_r
+                        lnz = (loz + ldz * dt) * inv_r
+                    } else {
+                        lnx = -ldx; lny = -ldy; lnz = -ldz
+                    }
+                }
+            }
+        }
+        ocy_b := loy + hh
+        bb := lox * ldx + ocy_b * ldy + loz * ldz
+        if bb <= zero {
+            px := lox - ldx * bb
+            py := ocy_b - ldy * bb
+            pz := loz - ldz * bb
+            disc := r2 - (px * px + py * py + pz * pz)
+            if disc >= zero {
+                dt := -bb - disc.sqrt()
+                if dt >= zero && dt <= best_t {
+                    best_hit = true
+                    best_t = dt
+                    if inv_r > zero {
+                        lnx = (lox + ldx * dt) * inv_r
+                        lny = (ocy_b + ldy * dt) * inv_r
+                        lnz = (loz + ldz * dt) * inv_r
+                    } else {
+                        lnx = -ldx; lny = -ldy; lnz = -ldz
+                    }
+                }
+            }
+        }
+        if !best_hit || !is_finite_f32(best_t) { return RaycastHit::miss() }
+        t2x := two * (qy * lnz - qz * lny)
+        t2y := two * (qz * lnx - qx * lnz)
+        t2z := two * (qx * lny - qy * lnx)
+        t := best_t * inv_len
+        pt := Vec3::new(ox + dx0 * t, oy + dy0 * t, oz + dz0 * t)
+        return RaycastHit::new(
+            t,
+            pt,
+            Vec3::new(
+                lnx + qw * t2x + (qy * t2z - qz * t2y),
+                lny + qw * t2y + (qz * t2x - qx * t2z),
+                lnz + qw * t2z + (qx * t2y - qy * t2x),
+            ),
+        )
+    }
+
+    d_unit := Vec3::new(dx, dy, dz)
+    if k == SHAPE_PLANE {
+        (pn, pd) := plane_from_transform(shape, xf)
+        (h_ok, dist, wn) := raycast_plane_unit(pn, pd, origin, d_unit, max_dist)
+        if !h_ok || !is_finite_f32(dist) { return RaycastHit::miss() }
+        t := dist * inv_len
+        return RaycastHit::new(t, Vec3::new(ox + dx0 * t, oy + dy0 * t, oz + dz0 * t), wn)
+    }
+    if k == SHAPE_CONVEX_HULL {
+        lo := xf.inverse_transform_point(origin)
+        ld := xf.inverse_transform_dir(d_unit)
+        (h_ok, dist, ln) := raycast_hull_local(hulls, shape.hull_index, lo, ld, max_dist)
+        if !h_ok || !is_finite_f32(dist) { return RaycastHit::miss() }
+        t := dist * inv_len
+        return RaycastHit::new(t, Vec3::new(ox + dx0 * t, oy + dy0 * t, oz + dz0 * t), xf.transform_dir(ln))
+    }
+    RaycastHit::miss()
+}
+
+// ---- Analytic & Conservative Advancement Sphere-Cast Queries ----
+
+@thread_safe
+fn closest_point_on_box_world(xf: &Transform, he: Vec3, p: Vec3) -> (Vec3, Vec3) {
+    lp := xf.inverse_transform_point(p)
+    clamped := Vec3::new(
+        lp.x.clamp(-he.x, he.x),
+        lp.y.clamp(-he.y, he.y),
+        lp.z.clamp(-he.z, he.z),
+    )
+    q := xf.transform_point(clamped)
+    mut fallback := Vec3::unit_y()
+    if clamped.distance_sq(lp) <= f32(1.0e-12) {
+        // Point inside box: nearest face normal.
+        dxp := (he.x - lp.x).abs()
+        dxn := (he.x + lp.x).abs()
+        dyp := (he.y - lp.y).abs()
+        dyn := (he.y + lp.y).abs()
+        dzp := (he.z - lp.z).abs()
+        dzn := (he.z + lp.z).abs()
+        mut min_f := dxp
+        mut ln := Vec3::unit_x()
+        if dxn < min_f { min_f = dxn; ln = Vec3::unit_x().neg() }
+        if dyp < min_f { min_f = dyp; ln = Vec3::unit_y() }
+        if dyn < min_f { min_f = dyn; ln = Vec3::unit_y().neg() }
+        if dzp < min_f { min_f = dzp; ln = Vec3::unit_z() }
+        if dzn < min_f { ln = Vec3::unit_z().neg() }
+        fallback = safe_normalize_or(xf.transform_dir(ln), Vec3::unit_y())
+    }
+    (q, fallback)
+}
+
+@thread_safe
+fn sphere_cast_ca(
+    shape: &Shape,
+    xf: &Transform,
+    hulls: &ConvexHullStore,
+    origin: Vec3,
+    radius: f32,
+    d_unit: Vec3,
+    max_dist: f32,
+    inv_len: f32,
+) -> ShapeCastHit {
+    k := shape.kind_u8()
+    mut dist := f32(0.0)
+    ca_tol := f32(1.0e-4)
+
+    for _step in 0..CA_MAX_ITERS {
+        c := origin.add(d_unit.scale(dist))
+        mut q := Vec3::zero()
+        mut sep := f32(0.0)
+        mut fallback_n := d_unit.neg()
+
+        if k == SHAPE_BOX {
+            (qb, fn_b) := closest_point_on_box_world(xf, shape.half_extents, c)
+            q = qb
+            fallback_n = fn_b
+            sep = c.distance(q)
+        } else {
+            sp := Shape::sphere(f32(0.0))
+            xf_s := Transform::new(c, Quat::identity())
+            res := gjk_distance(&sp, &xf_s, shape, xf, hulls, xf.pos.sub(c))
+            if res.intersecting {
+                return ShapeCastHit::new(dist * inv_len, c, fallback_n)
+            }
+            q = res.point_b
+            sep = res.distance
+            fallback_n = res.normal.neg()
+        }
+
+        if sep <= radius + ca_tol {
+            n := if sep > f32(1.0e-8) {
+                safe_normalize_or(c.sub(q), fallback_n)
+            } else {
+                fallback_n
+            }
+            return ShapeCastHit::new(dist * inv_len, q, n)
+        }
+
+        n := c.sub(q).scale(f32(1.0) / sep)
+        v_close := -d_unit.dot(n)
+        if v_close <= f32(1.0e-6) {
+            return ShapeCastHit::miss()
+        }
+        dt := (sep - radius) / v_close
+        dist = dist + dt
+        if dist > max_dist {
+            return ShapeCastHit::miss()
+        }
+    }
+
+    ShapeCastHit::miss()
+}
+
+@thread_safe
+pub fn sphere_cast_shape(
+    shape: &Shape,
+    xf: &Transform,
+    hulls: &ConvexHullStore,
+    origin: Vec3,
+    radius: f32,
+    dir: Vec3,
+    max_t: f32,
+) -> ShapeCastHit {
+    if !is_finite_vec3(origin) || !is_finite_vec3(dir) || !is_finite_f32(radius) ||
+        !is_finite_f32(max_t) || max_t < f32(0.0) || radius < f32(0.0)
+    {
+        return ShapeCastHit::miss()
+    }
+    if radius <= f32(0.0) {
+        rh := raycast_shape(shape, xf, hulls, origin, dir, max_t)
+        if !rh.hit {
+            return ShapeCastHit::miss()
+        }
+        return ShapeCastHit::new(rh.t, rh.point, rh.normal)
+    }
+
+    d_len_sq := dir.length_sq()
+    if d_len_sq <= f32(1.0e-12) {
+        return ShapeCastHit::miss()
+    }
+    d_len := d_len_sq.sqrt()
+    inv_len := f32(1.0) / d_len
+    d_unit := dir.scale(inv_len)
+    max_dist := max_t * d_len
+    k := shape.kind_u8()
+
+    if k == SHAPE_SPHERE {
+        sum_r := shape.radius + radius
+        (hit, dist, n) := raycast_sphere_unit(xf.pos, sum_r, origin, d_unit, max_dist)
+        if !hit {
+            return ShapeCastHit::miss()
+        }
+        pt := xf.pos.add(n.scale(shape.radius))
+        return ShapeCastHit::new(dist * inv_len, pt, n)
+    }
+
+    if k == SHAPE_PLANE {
+        (pn, pd) := plane_from_transform(shape, xf)
+        sd := pn.dot(origin) - pd
+        if sd <= radius {
+            pt := origin.sub(pn.scale(sd))
+            return ShapeCastHit::new(f32(0.0), pt, pn)
+        }
+        denom := pn.dot(d_unit)
+        if denom >= -PARALLEL_EPS {
+            return ShapeCastHit::miss()
+        }
+        dist := (pd + radius - pn.dot(origin)) / denom
+        if dist < f32(0.0) || dist > max_dist {
+            return ShapeCastHit::miss()
+        }
+        hit_c := origin.add(d_unit.scale(dist))
+        pt := hit_c.sub(pn.scale(radius))
+        return ShapeCastHit::new(dist * inv_len, pt, pn)
+    }
+
+    if k == SHAPE_CAPSULE {
+        qa := xf.rot.to_array()
+        qx := qa[0]; qy := qa[1]; qz := qa[2]; qw := qa[3]
+        (lox, loy, loz) := quat_rotate_scalar(-qx, -qy, -qz, qw, origin.x - xf.pos.x, origin.y - xf.pos.y, origin.z - xf.pos.z)
+        (ldx, ldy, ldz) := quat_rotate_scalar(-qx, -qy, -qz, qw, d_unit.x, d_unit.y, d_unit.z)
+        hh := shape.half_height.max(f32(0.0))
+        sum_r := shape.radius + radius
+        (hit, dist, lnx, lny, lnz) := raycast_capsule_local_f32(sum_r, hh, lox, loy, loz, ldx, ldy, ldz, max_dist)
+        if !hit {
+            return ShapeCastHit::miss()
+        }
+        (wnx, wny, wnz) := quat_rotate_scalar(qx, qy, qz, qw, lnx, lny, lnz)
+        wn := Vec3::new(wnx, wny, wnz)
+        hit_c := origin.add(d_unit.scale(dist))
+        pt := hit_c.sub(wn.scale(radius))
+        return ShapeCastHit::new(dist * inv_len, pt, wn)
+    }
+
+    if k == SHAPE_BOX {
+        // Transform ray into box local frame ONCE — zero quat rotations inside CA loop!
+        qv := xf.rot.to_f32x4()
+        qx := qv.get(usize(0))
+        qy := qv.get(usize(1))
+        qz := qv.get(usize(2))
+        qw := qv.get(usize(3))
+        two := f32(2.0)
+        nqx := -qx; nqy := -qy; nqz := -qz
+        rx := origin.x - xf.pos.x; ry := origin.y - xf.pos.y; rz := origin.z - xf.pos.z
+        t0x := two * (nqy * rz - nqz * ry)
+        t0y := two * (nqz * rx - nqx * rz)
+        t0z := two * (nqx * ry - nqy * rx)
+        lox := rx + qw * t0x + (nqy * t0z - nqz * t0y)
+        loy := ry + qw * t0y + (nqz * t0x - nqx * t0z)
+        loz := rz + qw * t0z + (nqx * t0y - nqy * t0x)
+        t1x := two * (nqy * d_unit.z - nqz * d_unit.y)
+        t1y := two * (nqz * d_unit.x - nqx * d_unit.z)
+        t1z := two * (nqx * d_unit.y - nqy * d_unit.x)
+        ldx := d_unit.x + qw * t1x + (nqy * t1z - nqz * t1y)
+        ldy := d_unit.y + qw * t1y + (nqz * t1x - nqx * t1z)
+        ldz := d_unit.z + qw * t1z + (nqx * t1y - nqy * t1x)
+
+        hx := shape.half_extents.x
+        hy := shape.half_extents.y
+        hz := shape.half_extents.z
+        mut dist := f32(0.0)
+        ca_tol := f32(1.0e-4)
+
+        for _step in 0..CA_MAX_ITERS {
+            cx := lox + ldx * dist
+            cy := loy + ldy * dist
+            cz := loz + ldz * dist
+            clx := cx.clamp(-hx, hx)
+            cly := cy.clamp(-hy, hy)
+            clz := cz.clamp(-hz, hz)
+            vx := cx - clx
+            vy := cy - cly
+            vz := cz - clz
+            sep2 := vx * vx + vy * vy + vz * vz
+            sep := sep2.sqrt()
+            if sep <= radius + ca_tol {
+                mut lnx := f32(0.0); mut lny := f32(1.0); mut lnz := f32(0.0)
+                if sep > f32(1.0e-8) {
+                    inv_s := f32(1.0) / sep
+                    lnx = vx * inv_s; lny = vy * inv_s; lnz = vz * inv_s
+                } else {
+                    dxp := (hx - cx).abs(); dxn := (hx + cx).abs()
+                    dyp := (hy - cy).abs(); dyn := (hy + cy).abs()
+                    dzp := (hz - cz).abs(); dzn := (hz + cz).abs()
+                    mut min_f := dxp
+                    lnx = f32(1.0); lny = f32(0.0); lnz = f32(0.0)
+                    if dxn < min_f { min_f = dxn; lnx = f32(-1.0); lny = f32(0.0); lnz = f32(0.0) }
+                    if dyp < min_f { min_f = dyp; lnx = f32(0.0); lny = f32(1.0); lnz = f32(0.0) }
+                    if dyn < min_f { min_f = dyn; lnx = f32(0.0); lny = f32(-1.0); lnz = f32(0.0) }
+                    if dzp < min_f { min_f = dzp; lnx = f32(0.0); lny = f32(0.0); lnz = f32(1.0) }
+                    if dzn < min_f { lnx = f32(0.0); lny = f32(0.0); lnz = f32(-1.0) }
+                }
+                t2x := two * (qy * clz - qz * cly)
+                t2y := two * (qz * clx - qx * clz)
+                t2z := two * (qx * cly - qy * clx)
+                wpx := clx + qw * t2x + (qy * t2z - qz * t2y) + xf.pos.x
+                wpy := cly + qw * t2y + (qz * t2x - qx * t2z) + xf.pos.y
+                wpz := clz + qw * t2z + (qx * t2y - qy * t2x) + xf.pos.z
+                t3x := two * (qy * lnz - qz * lny)
+                t3y := two * (qz * lnx - qx * lnz)
+                t3z := two * (qx * lny - qy * lnx)
+                wnx := lnx + qw * t3x + (qy * t3z - qz * t3y)
+                wny := lny + qw * t3y + (qz * t3x - qx * t3z)
+                wnz := lnz + qw * t3z + (qx * t3y - qy * t3x)
+                return ShapeCastHit::new(dist * inv_len, Vec3::new(wpx, wpy, wpz), Vec3::new(wnx, wny, wnz))
+            }
+            v_close := -(ldx * vx + ldy * vy + ldz * vz) / sep
+            if v_close <= f32(1.0e-6) {
+                return ShapeCastHit::miss()
+            }
+            dist = dist + (sep - radius) / v_close
+            if dist > max_dist {
+                return ShapeCastHit::miss()
+            }
+        }
+        return ShapeCastHit::miss()
+    }
+
+    if k == SHAPE_CONVEX_HULL && hulls.is_valid(shape.hull_index) {
+        return sphere_cast_ca(shape, xf, hulls, origin, radius, d_unit, max_dist, inv_len)
+    }
+
+    ShapeCastHit::miss()
+}

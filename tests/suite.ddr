@@ -1,0 +1,100 @@
+capability unsafe
+
+import prick.quat.Quat
+import prick.vec.Vec3
+import ..src.types.{
+    BODY_DYNAMIC,
+    BodyDesc,
+    BodyId,
+    BroadphasePair,
+    ColliderDesc,
+    ColliderId,
+    ContactManifold,
+    ContactPoint,
+    INVALID_INDEX,
+    JointDesc,
+    JointId,
+    Material,
+    PhysicsConfig,
+    RaycastHit,
+    SHAPE_BOX,
+    Shape,
+    ShapeCastHit,
+    StepStats,
+    Transform,
+    body_type_to_u8,
+    compute_tangent_basis,
+    is_finite_vec3,
+    shape_kind_to_u8,
+}
+
+@test fn types_handles_shapes_manifolds_and_basis() {
+    inv := BodyId::invalid()
+    assert(!inv.is_valid())
+    b0 := BodyId::new(u32(3), u32(1))
+    b1 := BodyId::new(u32(3), u32(2))
+    assert(b0.is_valid())
+    assert(!b0.eq(b1))
+    assert(b0.index == u32(3))
+
+    c0 := ColliderId::invalid()
+    assert(!c0.is_valid())
+    j0 := JointId::new(u32(0), u32(1))
+    assert(j0.is_valid())
+
+    bd := BodyDesc::dynamic(Vec3::new(f32(1.0), f32(2.0), f32(3.0)))
+    assert(body_type_to_u8(bd.body_type) == BODY_DYNAMIC)
+    s := Shape::box_shape(f32(0.5), f32(1.0), f32(0.25))
+    assert(shape_kind_to_u8(s.kind) == SHAPE_BOX)
+    cd := ColliderDesc::with_material(s, Material::default())
+    assert(cd.material.friction > f32(0.0))
+
+    jd := JointDesc::distance(b0, b1, Vec3::zero(), Vec3::zero(), f32(2.0))
+    assert(jd.length == f32(2.0))
+
+    (t1, t2) := compute_tangent_basis(Vec3::unit_y())
+    assert(t1.dot(Vec3::unit_y()).abs() < f32(1.0e-5))
+    assert(t2.dot(Vec3::unit_y()).abs() < f32(1.0e-5))
+    assert(t1.dot(t2).abs() < f32(1.0e-5))
+    assert((t1.length() - f32(1.0)).abs() < f32(1.0e-5))
+
+    mut m := ContactManifold::empty()
+    m.body_a = b0
+    m.body_b = b1
+    m.set_normal(Vec3::unit_y())
+    m.push_point(ContactPoint::new(
+        Vec3::new(f32(0.0), f32(0.05), f32(0.0)),
+        Vec3::new(f32(0.0), f32(0.0), f32(0.0)),
+        Vec3::zero(),
+        Vec3::zero(),
+        Vec3::unit_y(),
+        f32(0.05),
+        u32(7),
+        ))
+    assert(m.count == u32(1))
+    m.flip()
+    assert(m.body_a.eq(b1))
+    assert(m.normal.y < f32(-0.99))
+
+    p := BroadphasePair::canonical(u32(9), u32(2))
+    assert(p.a == u32(2) && p.b == u32(9))
+
+    aabb := s.compute_aabb(Vec3::new(f32(1.0), f32(0.0), f32(0.0)), Quat::identity())
+    assert((aabb.max.x() - f32(1.5)).abs() < f32(1.0e-5))
+
+    xf := Transform::new(Vec3::new(f32(1.0), f32(2.0), f32(3.0)), Quat::from_axis_angle(Vec3::unit_y(), f32(1.5707963)))
+    w := xf.transform_point(Vec3::unit_x())
+    rt := xf.inverse_transform_point(w)
+    assert(rt.approx_eq(Vec3::unit_x(), f32(1.0e-5)))
+    assert(is_finite_vec3(w))
+
+    cfg := PhysicsConfig::default()
+    assert(cfg.gravity.y < f32(-9.0))
+    st := StepStats::zero()
+    assert(st.body_count == u32(0))
+    assert(!RaycastHit::miss().hit)
+    assert(!ShapeCastHit::miss().hit)
+    assert(INVALID_INDEX == u32(0xFFFFFFFF))
+    assert((Material::combine_friction(f32(0.4), f32(0.4)) - f32(0.4)).abs() < f32(1.0e-5))
+    assert(Material::combine_restitution(f32(0.2), f32(0.8)) == f32(0.8))
+}

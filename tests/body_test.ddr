@@ -1,0 +1,601 @@
+capability unsafe
+
+import prick.geom.Aabb
+import prick.mat.Mat3
+import prick.quat.Quat
+import prick.vec.Vec3
+import ..src.body.{
+    BodyStore,
+    combine_mass_inertia,
+    compute_shape_mass_inertia,
+    parallel_axis_inertia,
+    rotate_diag_inertia,
+}
+import ..src.types.{
+    BodyDesc,
+    BodyId,
+    INVALID_INDEX,
+    Shape,
+    is_finite_f32,
+    is_finite_vec3,
+}
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+@test fn body_free_fall_matches_analytic() {
+    mut store := BodyStore::new()
+    mut desc := BodyDesc::dynamic(Vec3::new(f32(1.0), f32(25.0), f32(-2.0)))
+    desc.linear_velocity = Vec3::new(f32(3.0), f32(4.0), f32(-1.5))
+    desc.linear_damping = f32(0.0)
+    desc.angular_damping = f32(0.0)
+    desc.gravity_scale = f32(1.0)
+    id := store.create(&desc)
+
+    // Semi-implicit Euler matches y(t) = y0 + v0*t + 0.5*g*t^2 + 0.5*g*dt*t.
+    g := Vec3::new(f32(0.0), f32(-9.81), f32(0.0))
+    dt := f32(1.0) / f32(60.0)
+    steps := 120
+    for _ in 0..steps {
+        store.integrate_velocities(g, dt, f32(400.0), f32(50.0))
+        store.integrate_positions(dt)
+    }
+    t := f32(steps) * dt
+    y_exact := f32(25.0) + f32(4.0) * t + f32(0.5) * g.y * t * t
+    y_symplectic := y_exact + f32(0.5) * g.y * dt * t
+    x_exact := f32(1.0) + f32(3.0) * t
+    z_exact := f32(-2.0) - f32(1.5) * t
+
+    idx := store.slot(id)
+    assert(approx(store.pos[idx].x, x_exact, f32(1.0e-4)))
+    assert(approx(store.pos[idx].z, z_exact, f32(1.0e-4)))
+    assert(approx(store.pos[idx].y, y_symplectic, f32(1.0e-3)))
+    assert(approx(store.pos[idx].y, y_exact, f32(0.2)))
+    assert(approx(store.lin_vel[idx].y, f32(4.0) + g.y * t, f32(1.0e-3)))
+}
+
+@test fn body_asymmetric_box_conserves_angular_momentum_and_energy() {
+    mut store := BodyStore::new()
+    mut desc := BodyDesc::dynamic(Vec3::zero())
+    desc.linear_damping = f32(0.0)
+    desc.angular_damping = f32(0.0)
+    desc.gravity_scale = f32(0.0)
+    desc.rotation = Quat::from_axis_angle(Vec3::new(f32(1.0), f32(2.0), f32(3.0)), f32(0.7)).normalize()
+    desc.angular_velocity = Vec3::new(f32(2.0), f32(1.5), f32(0.8))
+    id := store.create(&desc)
+
+    // Asymmetric box (half extents 0.5 x 1.0 x 2.0)
+    shape := Shape::box_shape(f32(0.5), f32(1.0), f32(2.0))
+    (m, i_diag) := compute_shape_mass_inertia(&shape, f32(1.0))
+    store.set_mass_inertia(id, m, i_diag)
+
+    l0 := store.get_angular_momentum(id)
+    l0_len := l0.length()
+    e0 := store.get_kinetic_energy(id)
+    w0 := store.ang_vel[store.slot(id)]
+
+    dt := f32(1.0) / f32(120.0)
+    mut max_w_delta := f32(0.0)
+    for _ in 0..600 {
+        store.integrate_velocities(Vec3::zero(), dt, f32(400.0), f32(50.0))
+        store.integrate_positions(dt)
+        idx := store.slot(id)
+        dw := store.ang_vel[idx].sub(w0).length()
+        if dw > max_w_delta { max_w_delta = dw }
+        assert(is_finite_vec3(store.ang_vel[idx]))
+        assert(is_finite_f32(store.rot[idx].w()))
+    }
+
+    l1 := store.get_angular_momentum(id)
+    l1_len := l1.length()
+    e1 := store.get_kinetic_energy(id)
+    // Gyroscopic precession must genuinely change world angular velocity.
+    assert(max_w_delta > f32(0.1))
+    // Angular momentum magnitude, vector, and kinetic energy stay tightly conserved.
+    assert(((l1_len - l0_len).abs() / l0_len) < f32(1.0e-3))
+    assert((l1.sub(l0).length() / l0_len) < f32(2.5e-2))
+    assert(((e1 - e0).abs() / e0) < f32(1.0e-3))
+}
+
+@test fn body_damping_is_monotonic_and_never_reverses() {
+    mut store := BodyStore::new()
+    mut desc := BodyDesc::dynamic(Vec3::zero())
+    desc.linear_velocity = Vec3::new(f32(10.0), f32(-7.0), f32(3.5))
+    desc.angular_velocity = Vec3::new(f32(-4.0), f32(9.0), f32(-1.5))
+    desc.linear_damping = f32(1000.0)
+    desc.angular_damping = f32(500.0)
+    desc.gravity_scale = f32(0.0)
+    id := store.create(&desc)
+    idx := store.slot(id)
+
+    mut prev_vx := store.lin_vel[idx].x
+    mut prev_vy := store.lin_vel[idx].y
+    mut prev_wx := store.ang_vel[idx].x
+    mut prev_wy := store.ang_vel[idx].y
+
+    dt := f32(0.5)
+    for step in 0..20 {
+        store.integrate_velocities(Vec3::zero(), dt, f32(400.0), f32(50.0))
+        lv := store.lin_vel[idx]
+        av := store.ang_vel[idx]
+        if step < 10 {
+            assert(lv.x > f32(0.0) && lv.x < prev_vx)
+            assert(lv.y < f32(0.0) && lv.y > prev_vy)
+            assert(lv.z > f32(0.0))
+            assert(av.x < f32(0.0) && av.x > prev_wx)
+            assert(av.y > f32(0.0) && av.y < prev_wy)
+            assert(av.z < f32(0.0))
+        } else {
+            // Eventually underflows cleanly to 0.0 in f32 without ever reversing sign.
+            assert(lv.x >= f32(0.0) && lv.x <= prev_vx)
+            assert(lv.y <= f32(0.0) && lv.y >= prev_vy)
+            assert(lv.z >= f32(0.0))
+            assert(av.x <= f32(0.0) && av.x >= prev_wx)
+            assert(av.y >= f32(0.0) && av.y <= prev_wy)
+            assert(av.z <= f32(0.0))
+        }
+        prev_vx = lv.x
+        prev_vy = lv.y
+        prev_wx = av.x
+        prev_wy = av.y
+    }
+}
+
+@test fn body_quaternion_unit_norm_over_10000_steps() {
+    mut store := BodyStore::new()
+    // Create 4 bodies to exercise the 4-wide SIMD path AND verify angle accumulation.
+    mut ids: [BodyId; 4] = [BodyId::invalid(); 4]
+    for k in 0..4 {
+        mut desc := BodyDesc::dynamic(Vec3::new(f32(k), f32(0.0), f32(0.0)))
+        desc.linear_damping = f32(0.0)
+        desc.angular_damping = f32(0.0)
+        desc.gravity_scale = f32(0.0)
+        desc.angular_velocity = if k == 0 {
+            Vec3::new(f32(0.0), f32(1.0), f32(0.0))
+        } else {
+            Vec3::new(f32(3.7), f32(-5.2), f32(2.1 + f32(k)))
+        }
+        ids[k] = store.create(&desc)
+    }
+
+    dt := f32(1.0) / f32(240.0)
+    mut max_norm_err := f32(0.0)
+    for _ in 0..10000 {
+        store.integrate_positions(dt)
+        for k in 0..4 {
+            q := store.rot[store.slot(ids[k])]
+            err := (q.length() - f32(1.0)).abs()
+            if err > max_norm_err { max_norm_err = err }
+            assert(is_finite_f32(q.x()) && is_finite_f32(q.y()) && is_finite_f32(q.z()) && is_finite_f32(q.w()))
+        }
+    }
+    assert(max_norm_err < f32(1.0e-5))
+
+    // Body 0 rotated around +Y at 1 rad/s for 10000/240 s -> verify orientation matches analytic angle.
+    total_angle := f32(10000.0) * dt
+    expected := Quat::from_axis_angle(Vec3::unit_y(), total_angle)
+    assert(store.rot[store.slot(ids[0])].approx_eq(expected, f32(2.0e-2)))
+}
+
+@test fn body_generational_handles_recycle_and_invalidate() {
+    mut store := BodyStore::new()
+    a := store.create(&BodyDesc::dynamic(Vec3::new(f32(1.0), f32(0.0), f32(0.0))))
+    b := store.create(&BodyDesc::dynamic(Vec3::new(f32(2.0), f32(0.0), f32(0.0))))
+    assert(a.is_valid() && b.is_valid())
+    assert(store.alive_count() == u32(2))
+    assert(store.is_alive(a) && store.is_alive(b))
+
+    assert(store.remove(a))
+    assert(!store.remove(a))
+    assert(!store.is_alive(a))
+    assert(store.slot(a) == usize(INVALID_INDEX))
+    assert(store.alive_count() == u32(1))
+
+    // Mutating through stale handle must be a no-op.
+    store.add_force(a, Vec3::new(f32(100.0), f32(0.0), f32(0.0)))
+    store.apply_impulse(a, Vec3::new(f32(50.0), f32(0.0), f32(0.0)))
+    store.set_pose(a, Vec3::new(f32(99.0), f32(99.0), f32(99.0)), Quat::identity())
+    store.set_velocity(a, Vec3::new(f32(99.0), f32(0.0), f32(0.0)), Vec3::zero())
+
+    c := store.create(&BodyDesc::dynamic(Vec3::new(f32(5.0), f32(6.0), f32(7.0))))
+    assert(c.index == a.index)
+    assert(c.gen != a.gen)
+    assert(!store.is_alive(a))
+    assert(store.is_alive(c))
+    assert(store.pos[store.slot(c)].approx_eq(Vec3::new(f32(5.0), f32(6.0), f32(7.0)), f32(1.0e-6)))
+    assert(store.lin_vel[store.slot(c)].approx_eq(Vec3::zero(), f32(1.0e-6)))
+    assert(store.force[store.slot(c)].approx_eq(Vec3::zero(), f32(1.0e-6)))
+    assert(store.alive_count() == u32(2))
+
+    // Invalid handle rejected.
+    assert(!store.is_alive(BodyId::invalid()))
+    assert(!store.remove(BodyId::invalid()))
+}
+
+@test fn body_mass_inertia_formulas_and_parallel_axis() {
+    // Sphere: V = 4/3 pi r^3, I = 2/5 m r^2
+    (ms, is_d) := compute_shape_mass_inertia(&Shape::sphere(f32(2.0)), f32(3.0))
+    ms_exp := f32(3.0) * (f32(4.0) / f32(3.0)) * f32(3.14159265) * f32(8.0)
+    is_exp := f32(0.4) * ms_exp * f32(4.0)
+    assert(approx(ms, ms_exp, f32(1.0e-3)))
+    assert(is_d.approx_eq(Vec3::splat(is_exp), f32(1.0e-3)))
+
+    // Box: full dims (2, 4, 6), V = 48, Ixx = m*(16+36)/12 = 4.3333*m
+    (mb, ib_d) := compute_shape_mass_inertia(&Shape::box_shape(f32(1.0), f32(2.0), f32(3.0)), f32(2.0))
+    assert(approx(mb, f32(96.0), f32(1.0e-4)))
+    assert(approx(ib_d.x, mb * f32(52.0) / f32(12.0), f32(1.0e-3)))
+    assert(approx(ib_d.y, mb * f32(40.0) / f32(12.0), f32(1.0e-3)))
+    assert(approx(ib_d.z, mb * f32(20.0) / f32(12.0), f32(1.0e-3)))
+
+    // Capsule with h = 0 collapses identically to Sphere.
+    (mc0, ic0) := compute_shape_mass_inertia(&Shape::capsule(f32(2.0), f32(0.0)), f32(3.0))
+    assert(approx(mc0, ms, f32(1.0e-3)))
+    assert(ic0.approx_eq(is_d, f32(1.0e-3)))
+
+    // Thin capsule (small r) approaches rod Ixz = m * L^2 / 12
+    (mr, ir) := compute_shape_mass_inertia(&Shape::capsule(f32(0.01), f32(2.0)), f32(1000.0))
+    assert(approx(ir.x, ir.z, f32(1.0e-5)))
+    assert(ir.x > ir.y * f32(1000.0))
+    assert(approx(ir.x, mr * f32(16.0) / f32(12.0), mr * f32(0.02)))
+
+    // Plane has zero mass/inertia.
+    (mp, ip) := compute_shape_mass_inertia(&Shape::plane(Vec3::unit_y(), f32(0.0)), f32(1.0))
+    assert(mp == f32(0.0) && ip.length_sq() == f32(0.0))
+
+    // Parallel axis theorem: two identical unit masses at (+1,0,0) and (-1,0,0) -> COM (0,0,0),
+    // Iyy = Izz = 2*(I0 + 1*1^2), Ixx = 2*I0.
+    i0 := Vec3::splat(f32(0.5))
+    t1 := parallel_axis_inertia(i0, f32(1.0), Vec3::new(f32(1.0), f32(0.0), f32(0.0)), Quat::identity())
+    assert(approx(t1.c0.x, f32(0.5), f32(1.0e-6)))
+    assert(approx(t1.c1.y, f32(1.5), f32(1.0e-6)))
+    assert(approx(t1.c2.z, f32(1.5), f32(1.0e-6)))
+
+    (tm, tc, ti) := combine_mass_inertia(
+        f32(1.0),
+        Vec3::new(f32(1.0), f32(0.0), f32(0.0)),
+        &rotate_diag_inertia(Quat::identity(), i0),
+        f32(1.0),
+        Vec3::new(f32(-1.0), f32(0.0), f32(0.0)),
+        Quat::identity(),
+        i0,
+    )
+    assert(approx(tm, f32(2.0), f32(1.0e-6)))
+    assert(tc.approx_eq(Vec3::zero(), f32(1.0e-6)))
+    assert(approx(ti.c0.x, f32(1.0), f32(1.0e-5)))
+    assert(approx(ti.c1.y, f32(3.0), f32(1.0e-5)))
+    assert(approx(ti.c2.z, f32(3.0), f32(1.0e-5)))
+}
+
+@test fn body_force_impulse_static_kinematic_and_sleep_wake() {
+    mut store := BodyStore::new()
+    s_id := store.create(&BodyDesc::static_body(Vec3::zero()))
+    k_id := store.create(&BodyDesc::kinematic(Vec3::new(f32(0.0), f32(1.0), f32(0.0))))
+    d_id := store.create(&BodyDesc::dynamic(Vec3::new(f32(0.0), f32(5.0), f32(0.0))))
+    store.set_mass_inertia(d_id, f32(2.0), Vec3::new(f32(4.0), f32(4.0), f32(4.0)))
+
+    // Static ignores forces/impulses/velocities.
+    store.add_force(s_id, Vec3::new(f32(0.0), f32(50.0), f32(0.0)))
+    store.apply_impulse(s_id, Vec3::new(f32(10.0), f32(0.0), f32(0.0)))
+    store.set_velocity(s_id, Vec3::new(f32(10.0), f32(0.0), f32(0.0)), Vec3::unit_y())
+    assert(store.lin_vel[store.slot(s_id)].length_sq() == f32(0.0))
+
+    // Kinematic moves with set velocity, ignores gravity/forces.
+    store.set_velocity(k_id, Vec3::new(f32(2.0), f32(0.0), f32(0.0)), Vec3::zero())
+    store.add_force(k_id, Vec3::new(f32(0.0), f32(-100.0), f32(0.0)))
+    store.integrate_velocities(Vec3::new(f32(0.0), f32(-9.81), f32(0.0)), f32(0.5), f32(400.0), f32(50.0))
+    store.integrate_positions(f32(0.5))
+    assert(store.pos[store.slot(k_id)].approx_eq(Vec3::new(f32(1.0), f32(1.0), f32(0.0)), f32(1.0e-5)))
+
+    // Off-center impulse produces exact linear + angular velocity delta (reset gravity delta first).
+    di := store.slot(d_id)
+    pd := store.pos[di]
+    store.set_velocity(d_id, Vec3::zero(), Vec3::zero())
+    store.apply_impulse_at_point(
+        d_id,
+        Vec3::new(f32(4.0), f32(0.0), f32(0.0)),
+        pd.add(Vec3::new(f32(0.0), f32(2.0), f32(0.0))),
+    )
+    assert(store.lin_vel[di].approx_eq(Vec3::new(f32(2.0), f32(0.0), f32(0.0)), f32(1.0e-5)))
+    // r = (0, 2, 0), J = (4, 0, 0), r x J = (0, 0, -8), dw = -8 / 4 = -2 around Z.
+    assert(store.ang_vel[di].approx_eq(Vec3::new(f32(0.0), f32(0.0), f32(-2.0)), f32(1.0e-5)))
+    // Velocity at world point pd + (0, 2, 0) = (2, 0, 0) + (0, 0, -2) x (0, 2, 0) = (6, 0, 0)
+    vp := store.get_velocity_at_point(d_id, pd.add(Vec3::new(f32(0.0), f32(2.0), f32(0.0))))
+    assert(vp.approx_eq(Vec3::new(f32(6.0), f32(0.0), f32(0.0)), f32(1.0e-5)))
+
+    // Off-center force produces torque and clears cleanly.
+    store.add_force_at_point(
+        d_id,
+        Vec3::new(f32(0.0), f32(0.0), f32(3.0)),
+        pd.add(Vec3::new(f32(2.0), f32(0.0), f32(0.0))),
+    )
+    assert(store.torque[di].approx_eq(Vec3::new(f32(0.0), f32(-6.0), f32(0.0)), f32(1.0e-5)))
+    store.clear_forces()
+    assert(store.force[di].length_sq() == f32(0.0) && store.torque[di].length_sq() == f32(0.0))
+
+    // Sleep transitions and waking via impulse/force/pose.
+    store.set_velocity(d_id, Vec3::new(f32(0.01), f32(0.0), f32(0.0)), Vec3::zero())
+    assert(!store.update_sleep_body(di, f32(0.05), f32(0.05), f32(0.5), f32(0.3)))
+    assert(store.update_sleep_body(di, f32(0.05), f32(0.05), f32(0.5), f32(0.3)))
+    assert(store.sleeping[di] != u8(0))
+    assert(store.lin_vel[di].length_sq() == f32(0.0))
+
+    // Sleeping body ignores integration.
+    p_sleep := store.pos[di]
+    store.integrate_velocities(Vec3::new(f32(0.0), f32(-9.81), f32(0.0)), f32(0.1), f32(400.0), f32(50.0))
+    store.integrate_positions(f32(0.1))
+    assert(store.pos[di].approx_eq(p_sleep, f32(1.0e-6)))
+
+    // Impulse wakes it back up.
+    store.apply_impulse(d_id, Vec3::new(f32(0.0), f32(2.0), f32(0.0)))
+    assert(store.sleeping[di] == u8(0))
+
+    // Island sleep: if one body is moving, neither sleeps.
+    d2_id := store.create(&BodyDesc::dynamic(Vec3::new(f32(3.0), f32(5.0), f32(0.0))))
+    store.set_velocity(d_id, Vec3::zero(), Vec3::zero())
+    store.set_velocity(d2_id, Vec3::new(f32(1.0), f32(0.0), f32(0.0)), Vec3::zero())
+    island: [u32; 2] = [d_id.index, d2_id.index]
+    assert(!store.update_sleep_island(&island, f32(0.05), f32(0.05), f32(0.5), f32(1.0)))
+    assert(store.sleeping[di] == u8(0))
+    store.set_velocity(d2_id, Vec3::zero(), Vec3::zero())
+    assert(store.update_sleep_island(&island, f32(0.05), f32(0.05), f32(0.5), f32(0.6)))
+    assert(store.sleeping[di] != u8(0) && store.sleeping[store.slot(d2_id)] != u8(0))
+
+    // allow_sleep = false prevents sleeping.
+    mut no_sleep := BodyDesc::dynamic(Vec3::zero())
+    no_sleep.allow_sleep = false
+    ns_id := store.create(&no_sleep)
+    assert(!store.update_sleep_body(store.slot(ns_id), f32(1.0), f32(1.0), f32(0.1), f32(10.0)))
+    assert(store.sleeping[store.slot(ns_id)] == u8(0))
+}
+
+@test fn body_simd_matches_scalar_parity_across_mixed_counts() {
+    counts: [i32; 6] = [0, 1, 3, 4, 7, 37]
+    g := Vec3::new(f32(0.5), f32(-9.81), f32(-1.2))
+    dt := f32(1.0) / f32(60.0)
+    max_lin := f32(25.0)
+    max_ang := f32(12.0)
+
+    for ci in 0..counts.len {
+        n := counts[ci]
+        mut simd_s := BodyStore::new()
+        mut scal_s := BodyStore::new()
+
+        for i in 0..n {
+            fi := f32(i)
+            mut desc := if i % 11 == 0 {
+                BodyDesc::static_body(Vec3::new(fi, f32(-1.0), f32(0.0)))
+            } else if i % 7 == 0 {
+                BodyDesc::kinematic(Vec3::new(fi, f32(2.0), -fi * f32(0.5)))
+            } else {
+                BodyDesc::dynamic(Vec3::new(fi * f32(1.3), f32(3.0) + fi * f32(0.25), -fi * f32(0.7)))
+            }
+            desc.rotation = Quat::from_axis_angle(
+                Vec3::new(f32(1.0) + fi * f32(0.1), f32(2.0), f32(-1.5) + fi * f32(0.05)),
+                fi * f32(0.37),
+            ).normalize()
+            desc.linear_velocity = Vec3::new(fi * f32(0.9) - f32(6.0), f32(12.0) - fi * f32(0.4), fi * f32(1.2) - f32(10.0))
+            desc.angular_velocity = Vec3::new(fi * f32(0.5) - f32(4.0), fi * f32(0.3) - f32(2.0), f32(8.0) - fi * f32(0.4))
+            desc.linear_damping = f32(0.05) + f32(i % 5) * f32(0.2)
+            desc.angular_damping = f32(0.02) + f32(i % 4) * f32(0.3)
+            desc.gravity_scale = f32(0.5) + f32(i % 3) * f32(0.5)
+            desc.start_sleeping = (i % 9 == 0) && (i % 11 != 0) && (i % 7 != 0)
+
+            id_a := simd_s.create(&desc)
+            id_b := scal_s.create(&desc)
+
+            if i % 3 == 0 {
+                shape := Shape::box_shape(f32(0.4), f32(0.9), f32(1.6))
+                (m, ii) := compute_shape_mass_inertia(&shape, f32(1.5))
+                simd_s.set_mass_inertia(id_a, m, ii)
+                scal_s.set_mass_inertia(id_b, m, ii)
+            } else {
+                shape := Shape::sphere(f32(0.5) + f32(i % 4) * f32(0.1))
+                (m, ii) := compute_shape_mass_inertia(&shape, f32(1.0))
+                simd_s.set_mass_inertia(id_a, m, ii)
+                scal_s.set_mass_inertia(id_b, m, ii)
+            }
+
+            if i % 5 == 1 {
+                f := Vec3::new(f32(12.0), f32(-5.0), f32(7.0))
+                simd_s.add_force(id_a, f)
+                scal_s.add_force(id_b, f)
+            }
+            if i % 6 == 2 {
+                tq := Vec3::new(f32(-3.0), f32(4.0), f32(2.0))
+                simd_s.add_torque(id_a, tq)
+                scal_s.add_torque(id_b, tq)
+            }
+        }
+        // Leave a dead hole inside a 4-wide block so the mixed-activity fallback is exercised too.
+        if n > 6 {
+            dead_a := BodyId::new(u32(5), simd_s.gen[5])
+            dead_b := BodyId::new(u32(5), scal_s.gen[5])
+            _ := simd_s.remove(dead_a)
+            _ := scal_s.remove(dead_b)
+        }
+
+        for _ in 0..8 {
+            simd_s.integrate_velocities(g, dt, max_lin, max_ang)
+            simd_s.integrate_positions(dt)
+            scal_s.integrate_velocities_scalar(g, dt, max_lin, max_ang)
+            scal_s.integrate_positions_scalar(dt)
+        }
+
+        assert(simd_s.len() == scal_s.len())
+        for i in 0..simd_s.pos.len {
+            assert(simd_s.pos[i].approx_eq(scal_s.pos[i], f32(1.0e-5)))
+            assert(simd_s.rot[i].approx_eq(scal_s.rot[i], f32(1.0e-5)))
+            assert(simd_s.lin_vel[i].approx_eq(scal_s.lin_vel[i], f32(1.0e-5)))
+            assert(simd_s.ang_vel[i].approx_eq(scal_s.ang_vel[i], f32(1.0e-5)))
+            assert(simd_s.inv_inertia_world[i].approx_eq(&scal_s.inv_inertia_world[i], f32(1.0e-5)))
+        }
+    }
+}
+
+@test fn body_aabb_update_skips_static_and_sleeping_and_guards_nan() {
+    mut store := BodyStore::new()
+    s_id := store.create(&BodyDesc::static_body(Vec3::new(f32(10.0), f32(0.0), f32(0.0))))
+    mut sl_desc := BodyDesc::dynamic(Vec3::new(f32(0.0), f32(2.0), f32(0.0)))
+    sl_desc.start_sleeping = true
+    sl_id := store.create(&sl_desc)
+    d_id := store.create(&BodyDesc::dynamic(Vec3::new(f32(3.0), f32(4.0), f32(5.0))))
+
+    mut shapes: []Shape = [Shape::sphere(f32(1.0)), Shape::sphere(f32(1.0)), Shape::sphere(f32(2.0))]
+    sentinel := Aabb::from_vec3(Vec3::splat(f32(-99.0)), Vec3::splat(f32(-98.0)))
+    mut aabbs: []Aabb = [sentinel, sentinel, sentinel]
+    store.update_body_aabbs(&shapes, &mut aabbs)
+
+    // Static and sleeping left untouched; dynamic updated tightly.
+    assert(approx(aabbs[store.slot(s_id)].min.x(), f32(-99.0), f32(1.0e-6)))
+    assert(approx(aabbs[store.slot(sl_id)].min.x(), f32(-99.0), f32(1.0e-6)))
+    di := store.slot(d_id)
+    assert(approx(aabbs[di].min.x(), f32(1.0), f32(1.0e-5)))
+    assert(approx(aabbs[di].max.y(), f32(6.0), f32(1.0e-5)))
+
+    // Degenerate zero-mass / NaN inputs never produce NaN/Inf.
+    store.set_mass_inertia(d_id, f32(-5.0), Vec3::zero())
+    assert(store.inv_mass[di] == f32(0.0))
+    assert(store.inv_inertia_local[di].length_sq() == f32(0.0))
+
+    nan := f32(0.0) / f32(0.0)
+    store.add_force(d_id, Vec3::new(nan, f32(1.0), f32(0.0)))
+    store.set_pose(d_id, Vec3::new(nan, f32(2.0), f32(3.0)), Quat::new(f32(0.0), f32(0.0), f32(0.0), f32(0.0)))
+    store.integrate_velocities(Vec3::new(f32(0.0), f32(-9.81), f32(0.0)), f32(1.0) / f32(60.0), f32(400.0), f32(50.0))
+    store.integrate_positions(f32(1.0) / f32(60.0))
+    assert(is_finite_vec3(store.pos[di]))
+    assert(is_finite_vec3(store.lin_vel[di]))
+    assert(is_finite_vec3(store.ang_vel[di]))
+    assert(approx(store.rot[di].length(), f32(1.0), f32(1.0e-5)))
+}
+
+@test fn body_sleep_island_and_simd_inf_regressions() {
+    // 1. Island sharing a start_sleeping body (sleep_timer == 0.0) must still let awake members sleep,
+    //    and duplicate indices in body_indices must only advance sleep_timer once per call.
+    mut store := BodyStore::new()
+    mut sl_desc := BodyDesc::dynamic(Vec3::zero())
+    sl_desc.start_sleeping = true
+    sl_id := store.create(&sl_desc)
+    aw_id := store.create(&BodyDesc::dynamic(Vec3::new(f32(1.0), f32(0.0), f32(0.0))))
+    island: [u32; 3] = [sl_id.index, aw_id.index, aw_id.index]
+    assert(store.sleep_timer[store.slot(sl_id)] == f32(0.0))
+    assert(!store.update_sleep_island(&island, f32(0.05), f32(0.05), f32(0.5), f32(0.3)))
+    assert(approx(store.sleep_timer[store.slot(aw_id)], f32(0.3), f32(1.0e-6)))
+    assert(store.sleeping[store.slot(aw_id)] == u8(0))
+    assert(store.update_sleep_island(&island, f32(0.05), f32(0.05), f32(0.5), f32(0.3)))
+    assert(store.sleeping[store.slot(aw_id)] != u8(0))
+    // All members now asleep -> returns false.
+    assert(!store.update_sleep_island(&island, f32(0.05), f32(0.05), f32(0.5), f32(0.3)))
+
+    // 2. 4-body SIMD block with +Inf velocity/angular velocity/quaternion matches scalar (no Inf*0=NaN).
+    mut simd_s := BodyStore::new()
+    mut scal_s := BodyStore::new()
+    for k in 0..4 {
+        mut d := BodyDesc::dynamic(Vec3::new(f32(k), f32(0.0), f32(0.0)))
+        d.gravity_scale = f32(0.0)
+        d.linear_damping = f32(0.0)
+        d.angular_damping = f32(0.0)
+        _ := simd_s.create(&d)
+        _ := scal_s.create(&d)
+    }
+    pos_inf := f32(1.0) / f32(0.0)
+    simd_s.lin_vel[1] = Vec3::new(pos_inf, f32(1.0), f32(0.0))
+    scal_s.lin_vel[1] = Vec3::new(pos_inf, f32(1.0), f32(0.0))
+    simd_s.ang_vel[2] = Vec3::new(f32(0.0), pos_inf, f32(0.0))
+    scal_s.ang_vel[2] = Vec3::new(f32(0.0), pos_inf, f32(0.0))
+    simd_s.rot[3] = Quat::new(pos_inf, f32(0.0), f32(0.0), f32(1.0))
+    scal_s.rot[3] = Quat::new(pos_inf, f32(0.0), f32(0.0), f32(1.0))
+    simd_s.ang_vel[3] = Vec3::new(f32(0.0), f32(1.0), f32(0.0))
+    scal_s.ang_vel[3] = Vec3::new(f32(0.0), f32(1.0), f32(0.0))
+
+    dt := f32(1.0) / f32(60.0)
+    simd_s.integrate_velocities(Vec3::zero(), dt, f32(100.0), f32(50.0))
+    scal_s.integrate_velocities_scalar(Vec3::zero(), dt, f32(100.0), f32(50.0))
+    // Lane 1 lin_vel must stay +Inf (NOT NaN); lane 2 ang_vel must stay +Inf (NOT NaN).
+    assert(simd_s.lin_vel[1].x == pos_inf && scal_s.lin_vel[1].x == pos_inf)
+    assert(simd_s.lin_vel[1].x == simd_s.lin_vel[1].x)
+    assert(simd_s.ang_vel[2].y == pos_inf && scal_s.ang_vel[2].y == pos_inf)
+    assert(simd_s.ang_vel[2].y == simd_s.ang_vel[2].y)
+    // Healthy lane 0 stays finite and matches scalar.
+    assert(simd_s.lin_vel[0].approx_eq(scal_s.lin_vel[0], f32(1.0e-6)))
+    assert(simd_s.ang_vel[0].approx_eq(scal_s.ang_vel[0], f32(1.0e-6)))
+
+    simd_s.integrate_positions(dt)
+    scal_s.integrate_positions_scalar(dt)
+    // Lane 3 had +Inf quat -> falls back to exact identity quaternion matching scalar (NOT NaN).
+    assert(simd_s.rot[3].approx_eq(Quat::identity(), f32(1.0e-6)))
+    assert(scal_s.rot[3].approx_eq(Quat::identity(), f32(1.0e-6)))
+}
+
+@test fn body_axial_symmetry_inertia_and_cayley_gyro() {
+    q := Quat::from_axis_angle(Vec3::new(f32(1.0), f32(-2.0), f32(1.5)), f32(0.83)).normalize()
+    rm := q.to_mat3a()
+    c0 := Vec3::new(rm.c0.get(usize(0)), rm.c0.get(usize(1)), rm.c0.get(usize(2)))
+    c1 := Vec3::new(rm.c1.get(usize(0)), rm.c1.get(usize(1)), rm.c1.get(usize(2)))
+    c2 := Vec3::new(rm.c2.get(usize(0)), rm.c2.get(usize(1)), rm.c2.get(usize(2)))
+    diags: [Vec3; 5] = [
+        Vec3::new(f32(2.5), f32(2.5), f32(2.5)), // isotropic
+        Vec3::new(f32(1.7), f32(4.2), f32(1.7)), // Y-axis (capsule)
+        Vec3::new(f32(1.9), f32(1.9), f32(5.1)), // Z-axis
+        Vec3::new(f32(3.8), f32(1.2), f32(1.2)), // X-axis
+        Vec3::new(f32(0.8), f32(2.3), f32(4.7)), // triaxial
+    ]
+    for i in 0..5 {
+        d := diags[i]
+        got := rotate_diag_inertia(q, d)
+        s0 := c0.scale(d.x)
+        s1 := c1.scale(d.y)
+        s2 := c2.scale(d.z)
+        ref := Mat3::from_cols(
+            s0.scale(c0.x).add(s1.scale(c1.x)).add(s2.scale(c2.x)),
+            s0.scale(c0.y).add(s1.scale(c1.y)).add(s2.scale(c2.y)),
+            s0.scale(c0.z).add(s1.scale(c1.z)).add(s2.scale(c2.z)),
+        )
+        assert(got.approx_eq(&ref, f32(1.0e-5)))
+    }
+
+    // Verify exact Cayley gyroscopic step for X-, Y-, and Z-axis symmetric bodies (4-wide SIMD path).
+    mut store := BodyStore::new()
+    mut ids: [BodyId; 4] = [BodyId::invalid(); 4]
+    inertias: [Vec3; 4] = [
+        Vec3::new(f32(2.0), f32(0.4), f32(2.0)), // Y capsule
+        Vec3::new(f32(2.0), f32(2.0), f32(0.4)), // Z cylinder
+        Vec3::new(f32(0.4), f32(2.0), f32(2.0)), // X cylinder
+        Vec3::new(f32(1.0), f32(1.0), f32(1.0)), // sphere
+    ]
+    mut l0_lens: [f32; 4] = [f32(0.0); 4]
+    mut e0s: [f32; 4] = [f32(0.0); 4]
+    mut w0s: [Vec3; 4] = [Vec3::zero(); 4]
+    for k in 0..4 {
+        mut desc := BodyDesc::dynamic(Vec3::new(f32(k * 2), f32(0.0), f32(0.0)))
+        desc.rotation = q
+        desc.angular_velocity = Vec3::new(f32(2.3), f32(-1.7), f32(1.9))
+        desc.linear_damping = f32(0.0)
+        desc.angular_damping = f32(0.0)
+        desc.gravity_scale = f32(0.0)
+        ids[k] = store.create(&desc)
+        store.set_mass_inertia(ids[k], f32(1.0), inertias[k])
+        l0_lens[k] = store.get_angular_momentum(ids[k]).length()
+        e0s[k] = store.get_kinetic_energy(ids[k])
+        w0s[k] = store.ang_vel[store.slot(ids[k])]
+    }
+    dt := f32(1.0) / f32(120.0)
+    mut max_dw: [f32; 4] = [f32(0.0); 4]
+    for _ in 0..600 {
+        store.integrate_velocities(Vec3::zero(), dt, f32(400.0), f32(50.0))
+        store.integrate_positions(dt)
+        for k in 0..4 {
+            dw := store.ang_vel[store.slot(ids[k])].sub(w0s[k]).length()
+            if dw > max_dw[k] { max_dw[k] = dw }
+        }
+    }
+    for k in 0..3 {
+        l1 := store.get_angular_momentum(ids[k]).length()
+        e1 := store.get_kinetic_energy(ids[k])
+        assert(max_dw[k] > f32(0.1))
+        assert(((l1 - l0_lens[k]).abs() / l0_lens[k]) < f32(1.0e-4))
+        assert(((e1 - e0s[k]).abs() / e0s[k]) < f32(1.0e-4))
+    }
+    // Isotropic body has zero gyroscopic precession.
+    assert(max_dw[3] < f32(1.0e-5))
+}

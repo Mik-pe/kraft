@@ -1,0 +1,3977 @@
+// Dual-tree 3D BVH broadphase (static + dynamic trees with 32B hot traversal nodes,
+// fat AABBs with 4x displacement prediction, SAH insertion, AVL balancing, auto spatial-median
+// optimization, explicit-stack traversal, active-subtree sleep pruning, zero per-step heap
+// allocations) plus 1-axis Sweep-and-Prune (SapBroadphase).
+capability unsafe
+
+import std.simd.{ F32x4, U8x16 }
+import prick.geom.Aabb
+import prick.vec.Vec3
+import .types.{ BroadphasePair, INVALID_INDEX, is_finite_f32 }
+
+pub const NODE_NULL: u32 = u32(0xFFFFFFFF)
+
+// 32-byte hot BVH node (8 x 4B words — 4 nodes per 128B Apple M5 cache line!):
+//   0..2: min_x, min_y, min_z (f32)
+//   3..5: max_x, max_y, max_z (f32)
+//   6:    child1 (internal) | user_id (leaf)
+//   7:    meta: bit31 = LEAF, bit30 = ACTIVE, bits0..29 = child2 (internal) | proxy_id (leaf)
+// Cold parent[] and height[] live in parallel side arrays, untouched during queries/traversal.
+pub const N_WORDS: usize = usize(8)
+pub const F_MIN_X: usize = usize(0)
+pub const F_MIN_Y: usize = usize(1)
+pub const F_MIN_Z: usize = usize(2)
+pub const F_MAX_X: usize = usize(3)
+pub const F_MAX_Y: usize = usize(4)
+pub const F_MAX_Z: usize = usize(5)
+pub const W_C1_OR_USER: usize = usize(6)
+pub const W_META: usize = usize(7)
+
+pub const META_LEAF: u32 = u32(0x8000_0000)
+pub const META_ACTIVE: u32 = u32(0x4000_0000)
+pub const META_IDX_MASK: u32 = u32(0x3FFF_FFFF)
+
+// 128-byte 4-wide SoA QBVH node (32 x 4B words = exactly 1 Apple M5 cache line!).
+// Stores 4 child AABBs SoA for single-instruction NEON F32x4 slab testing.
+//   0..3:   min_x[4]   4..7:   min_y[4]   8..11:  min_z[4]
+//   12..15: max_x[4]   16..19: max_y[4]   20..23: max_z[4]
+//   24..27: child[4] (internal QbvhNode index if leaf bit == 0, else user_id)
+//   28:     meta (bits 0..3 = valid mask, bits 4..7 = leaf mask)
+pub const QBVH_WORDS: usize = usize(32)
+pub const QBVH_MIN_X: usize = usize(0)
+pub const QBVH_MIN_Y: usize = usize(4)
+pub const QBVH_MIN_Z: usize = usize(8)
+pub const QBVH_MAX_X: usize = usize(12)
+pub const QBVH_MAX_Y: usize = usize(16)
+pub const QBVH_MAX_Z: usize = usize(20)
+pub const QBVH_CHILD: usize = usize(24)
+pub const QBVH_META: usize = usize(28)
+
+@repr(C)
+struct QbvhNode {
+    min_x0: f32,
+    min_x1: f32,
+    min_x2: f32,
+    min_x3: f32,
+    min_y0: f32,
+    min_y1: f32,
+    min_y2: f32,
+    min_y3: f32,
+    min_z0: f32,
+    min_z1: f32,
+    min_z2: f32,
+    min_z3: f32,
+    max_x0: f32,
+    max_x1: f32,
+    max_x2: f32,
+    max_x3: f32,
+    max_y0: f32,
+    max_y1: f32,
+    max_y2: f32,
+    max_y3: f32,
+    max_z0: f32,
+    max_z1: f32,
+    max_z2: f32,
+    max_z3: f32,
+    child0: u32,
+    child1: u32,
+    child2: u32,
+    child3: u32,
+    meta: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+const RAY_STACK_CAP: usize = usize(128)
+
+const SAP4_MIN_LEAVES: usize = usize(32)
+const SAP4_MAX_LEAVES: usize = usize(2048)
+const SAP4_SENTINEL: f32 = f32(1.0e30)
+const SAP4_LIMIT: f32 = f32(1.0e29)
+
+const PROXY_FLAG_ALIVE: u32 = u32(1)
+const PROXY_FLAG_STATIC: u32 = u32(2)
+const PROXY_FLAG_ACTIVE: u32 = u32(4)
+const PROXY_WORDS: usize = usize(10)
+
+const SAP_WORDS: usize = usize(8)
+const SAP_META_STATIC: u32 = u32(0x8000_0000)
+const SAP_META_ACTIVE: u32 = u32(0x4000_0000)
+const SAP_META_PROXY_MASK: u32 = u32(0x3FFF_FFFF)
+
+const QUERY_STACK_CAP: usize = usize(256)
+const RAY_STACK_HIT_CAP: usize = usize(256)
+const SIGN_XYZ_MASK: u32 = u32(0x0888)
+const DISP_MULT: f32 = f32(4.0)
+const EPS_RAY_DIR: f32 = f32(1.0e-12)
+const INF_T: f32 = f32(1.0e30)
+const ZERO_F32: f32 = f32(0.0)
+const TWO_F32: f32 = f32(2.0)
+const AUTO_OPT_MIN_LEAVES: usize = usize(128)
+
+@repr(C)
+struct BvhNode {
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    c1_or_user: u32,
+    meta: u32,
+}
+
+@repr(C)
+struct Proxy {
+    tight_min_x: f32,
+    tight_min_y: f32,
+    tight_min_z: f32,
+    tight_max_x: f32,
+    tight_max_y: f32,
+    tight_max_z: f32,
+    user_id: u32,
+    node_idx: u32,
+    flags: u32,
+    pad: u32,
+}
+
+struct BvhTree {
+    nodes: []BvhNode,
+    parents: []u32,
+    heights: []i32,
+    free_list: []u32,
+    root: u32,
+    node_count: usize,
+    live_leaves: usize,
+    inserts_since_opt: usize,
+    reinserts_since_opt: usize,
+    has_optimized: bool,
+    needs_optimize: bool,
+    rebuild_indices: []u32,
+    rebuild_centroids: []f32,
+    rebuild_stack_lo: []usize,
+    rebuild_stack_hi: []usize,
+    rebuild_stack_slot: []u32,
+}
+
+// Zero-alloc explicit-stack closest-hit ray traversal iterator over static then dynamic BVH.
+// Call `next_hit(&bp, best_t)` in a loop, passing the tightened shape-hit distance each time
+// so nodes behind `best_t` are pruned immediately with zero candidate buffer or sort.
+pub struct RayIter {
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    idx: f32,
+    idy: f32,
+    idz: f32,
+    par_mask: u32,
+    phase: u32,
+    sp: usize,
+    stack_node: [u32; 128],
+    stack_t: [f32; 128],
+}
+
+pub struct Broadphase {
+    static_tree: BvhTree,
+    dynamic_tree: BvhTree,
+    static_qbvh: []QbvhNode,
+    static_qbvh_root: u32,
+    proxies: []Proxy,
+    free_proxies: []u32,
+    proxy_live: usize,
+    margin: f32,
+    pairs: []BroadphasePair,
+    pair_count: usize,
+    self_stack: []u32,
+    cross_stack_a: []u32,
+    cross_stack_b: []u32,
+    sap_order: []u32,
+    sap_a0: []f32,
+    sap_a1: []f32,
+    sap_b0: []f32,
+    sap_b1: []f32,
+    sap_c0: []f32,
+    sap_c1: []f32,
+    sap_uid: []u32,
+    sap_act: []u8,
+    sap_axis: usize,
+    sap_dirty_topo: bool,
+    sap_inited: bool,
+}
+
+// ---- Low-level AABB & SIMD Helpers ----
+
+@inline(always)
+@thread_safe
+fn sanitize_f32(x: f32) -> f32 {
+    if is_finite_f32(x) { x + ZERO_F32 } else { ZERO_F32 }
+}
+
+@inline(always)
+@thread_safe
+fn sanitize_bounds(aabb: &Aabb) -> (f32, f32, f32, f32, f32, f32) {
+    ax := sanitize_f32(aabb.min.x())
+    ay := sanitize_f32(aabb.min.y())
+    az := sanitize_f32(aabb.min.z())
+    bx := sanitize_f32(aabb.max.x())
+    by := sanitize_f32(aabb.max.y())
+    bz := sanitize_f32(aabb.max.z())
+    lx := if ax <= bx { ax } else { bx }
+    hx := if ax <= bx { bx } else { ax }
+    ly := if ay <= by { ay } else { by }
+    hy := if ay <= by { by } else { ay }
+    lz := if az <= bz { az } else { bz }
+    hz := if az <= bz { bz } else { az }
+    (lx, ly, lz, hx, hy, hz)
+}
+
+@inline(always)
+@thread_safe
+fn aabb_overlap_raw(
+    ax0: f32, ay0: f32, az0: f32, ax1: f32, ay1: f32, az1: f32,
+    bx0: f32, by0: f32, bz0: f32, bx1: f32, by1: f32, bz1: f32,
+) -> bool {
+    ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0 && az0 <= bz1 && az1 >= bz0
+}
+
+// Branchless SIMD AABB overlap check (assumes finite, +0.0-normalized min/max lanes 0..2).
+@inline(always)
+@thread_safe
+pub fn aabb_overlap_simd(min_a: F32x4, max_a: F32x4, min_b: F32x4, max_b: F32x4) -> bool {
+    sep := max_b.sub(min_a).to_v128().bit_or(max_a.sub(min_b).to_v128())
+    U8x16::from_v128(sep).movemask().bit_and(SIGN_XYZ_MASK) == u32(0)
+}
+
+@inline(always)
+@thread_safe
+unsafe fn node_overlap_fast(
+    ax0: f32, ay0: f32, az0: f32, ax1: f32, ay1: f32, az1: f32,
+    fp: *const f32,
+) -> bool {
+    ax0 <= fp.add(F_MAX_X).read() &&
+        ax1 >= fp.add(F_MIN_X).read() &&
+        ay0 <= fp.add(F_MAX_Y).read() &&
+        ay1 >= fp.add(F_MIN_Y).read() &&
+        az0 <= fp.add(F_MAX_Z).read() &&
+        az1 >= fp.add(F_MIN_Z).read()
+}
+
+@inline(always)
+@thread_safe
+unsafe fn node_overlap_pair_fast(fp1: *const f32, fp2: *const f32) -> bool {
+    fp1.add(F_MIN_X).read() <= fp2.add(F_MAX_X).read() &&
+        fp1.add(F_MAX_X).read() >= fp2.add(F_MIN_X).read() &&
+        fp1.add(F_MIN_Y).read() <= fp2.add(F_MAX_Y).read() &&
+        fp1.add(F_MAX_Y).read() >= fp2.add(F_MIN_Y).read() &&
+        fp1.add(F_MIN_Z).read() <= fp2.add(F_MAX_Z).read() &&
+        fp1.add(F_MAX_Z).read() >= fp2.add(F_MIN_Z).read()
+}
+
+@inline(always)
+@thread_safe
+unsafe fn node_area_fp(fp: *const f32) -> f32 {
+    dx := fp.add(F_MAX_X).read() - fp.add(F_MIN_X).read()
+    dy := fp.add(F_MAX_Y).read() - fp.add(F_MIN_Y).read()
+    dz := fp.add(F_MAX_Z).read() - fp.add(F_MIN_Z).read()
+    dx * (dy + dz) + dy * dz
+}
+
+@inline(always)
+@thread_safe
+unsafe fn union_area_fp(
+    fp: *const f32,
+    lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32,
+) -> f32 {
+    ux0 := fp.add(F_MIN_X).read().min(lx)
+    uy0 := fp.add(F_MIN_Y).read().min(ly)
+    uz0 := fp.add(F_MIN_Z).read().min(lz)
+    ux1 := fp.add(F_MAX_X).read().max(hx)
+    uy1 := fp.add(F_MAX_Y).read().max(hy)
+    uz1 := fp.add(F_MAX_Z).read().max(hz)
+    dx := ux1 - ux0
+    dy := uy1 - uy0
+    dz := uz1 - uz0
+    dx * (dy + dz) + dy * dz
+}
+
+@inline(always)
+@thread_safe
+fn sphere_overlaps_aabb_raw(
+    cx: f32, cy: f32, cz: f32, r2: f32,
+    lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32,
+) -> bool {
+    qx := cx.clamp(lx, hx)
+    qy := cy.clamp(ly, hy)
+    qz := cz.clamp(lz, hz)
+    dx := cx - qx
+    dy := cy - qy
+    dz := cz - qz
+    dx * dx + dy * dy + dz * dz <= r2
+}
+
+// Branchless IEEE-754 slab ray-vs-AABB test for rays with all non-parallel components.
+@inline(always)
+@thread_safe
+fn ray_aabb_slab_fast(
+    ox: f32, oy: f32, oz: f32,
+    idx: f32, idy: f32, idz: f32,
+    max_t: f32,
+    lx: f32, ly: f32, lz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> (bool, f32) {
+    tx0 := (lx - ox) * idx
+    tx1 := (hx - ox) * idx
+    ty0 := (ly - oy) * idy
+    ty1 := (hy - oy) * idy
+    tz0 := (lz - oz) * idz
+    tz1 := (hz - oz) * idz
+    tmin := tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(ZERO_F32)
+    tmax := tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(max_t)
+    (tmin <= tmax, tmin)
+}
+
+// NaN-safe slab ray-vs-AABB test; returns (hit, t_enter >= 0) within [0, max_t].
+@inline(always)
+@thread_safe
+fn ray_aabb_slab(
+    ox: f32, oy: f32, oz: f32,
+    idx: f32, idy: f32, idz: f32,
+    par_x: bool, par_y: bool, par_z: bool,
+    max_t: f32,
+    lx: f32, ly: f32, lz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> (bool, f32) {
+    mut tmin := ZERO_F32
+    mut tmax := max_t
+
+    if par_x {
+        if ox < lx || ox > hx { return (false, ZERO_F32) }
+    } else {
+        t0 := (lx - ox) * idx
+        t1 := (hx - ox) * idx
+        tn := if t0 <= t1 { t0 } else { t1 }
+        tx := if t0 <= t1 { t1 } else { t0 }
+        if tn > tmin { tmin = tn }
+        if tx < tmax { tmax = tx }
+        if tmin > tmax { return (false, ZERO_F32) }
+    }
+
+    if par_y {
+        if oy < ly || oy > hy { return (false, ZERO_F32) }
+    } else {
+        t0 := (ly - oy) * idy
+        t1 := (hy - oy) * idy
+        tn := if t0 <= t1 { t0 } else { t1 }
+        tx := if t0 <= t1 { t1 } else { t0 }
+        if tn > tmin { tmin = tn }
+        if tx < tmax { tmax = tx }
+        if tmin > tmax { return (false, ZERO_F32) }
+    }
+
+    if par_z {
+        if oz < lz || oz > hz { return (false, ZERO_F32) }
+    } else {
+        t0 := (lz - oz) * idz
+        t1 := (hz - oz) * idz
+        tn := if t0 <= t1 { t0 } else { t1 }
+        tx := if t0 <= t1 { t1 } else { t0 }
+        if tn > tmin { tmin = tn }
+        if tx < tmax { tmax = tx }
+        if tmin > tmax { return (false, ZERO_F32) }
+    }
+
+    (true, tmin)
+}
+
+@inline(always)
+@thread_safe
+fn empty_node() -> BvhNode {
+    BvhNode {
+        min_x: ZERO_F32, min_y: ZERO_F32, min_z: ZERO_F32,
+        max_x: ZERO_F32, max_y: ZERO_F32, max_z: ZERO_F32,
+        c1_or_user: u32(0), meta: u32(0),
+    }
+}
+
+@inline(always)
+@thread_safe
+fn sort_hits_insertion(out: &mut []u32, ts: &mut []f32, n: usize) {
+    mut i := usize(1)
+    while i < n {
+        kt := ts[i]
+        ku := out[i]
+        mut j := i
+        while j > usize(0) {
+            prev := ts[j - usize(1)]
+            if prev <= kt { break }
+            ts[j] = prev
+            out[j] = out[j - usize(1)]
+            j = j - usize(1)
+        }
+        ts[j] = kt
+        out[j] = ku
+        i = i + usize(1)
+    }
+}
+
+@inline(always)
+@thread_safe
+fn sort_hits_insertion_256(out: &mut []u32, ts: &mut [f32; 256], n: usize) {
+    mut i := usize(1)
+    while i < n {
+        kt := ts[i]
+        ku := out[i]
+        mut j := i
+        while j > usize(0) {
+            prev := ts[j - usize(1)]
+            if prev <= kt { break }
+            ts[j] = prev
+            out[j] = out[j - usize(1)]
+            j = j - usize(1)
+        }
+        ts[j] = kt
+        out[j] = ku
+        i = i + usize(1)
+    }
+}
+
+@thread_safe
+fn sort_hits_shell(out: &mut []u32, ts: &mut []f32, n: usize) {
+    if n <= usize(32) {
+        sort_hits_insertion(out, ts, n)
+        return
+    }
+    gaps: [usize; 9] = [
+        usize(1750), usize(701), usize(301), usize(132),
+        usize(57), usize(23), usize(10), usize(4), usize(1),
+    ]
+    mut gi := usize(0)
+    while gi < usize(9) {
+        gap := gaps[gi]
+        if gap < n {
+            mut i := gap
+            while i < n {
+                kt := ts[i]
+                ku := out[i]
+                mut j := i
+                while j >= gap {
+                    prev := ts[j - gap]
+                    if prev <= kt { break }
+                    ts[j] = prev
+                    out[j] = out[j - gap]
+                    j = j - gap
+                }
+                ts[j] = kt
+                out[j] = ku
+                i = i + usize(1)
+            }
+        }
+        gi = gi + usize(1)
+    }
+}
+
+@thread_safe
+fn sort_hits_shell_256(out: &mut []u32, ts: &mut [f32; 256], n: usize) {
+    if n <= usize(32) {
+        sort_hits_insertion_256(out, ts, n)
+        return
+    }
+    gaps: [usize; 5] = [usize(132), usize(57), usize(23), usize(10), usize(4)]
+    mut gi := usize(0)
+    while gi < usize(5) {
+        gap := gaps[gi]
+        if gap < n {
+            mut i := gap
+            while i < n {
+                kt := ts[i]
+                ku := out[i]
+                mut j := i
+                while j >= gap {
+                    prev := ts[j - gap]
+                    if prev <= kt { break }
+                    ts[j] = prev
+                    out[j] = out[j - gap]
+                    j = j - gap
+                }
+                ts[j] = kt
+                out[j] = ku
+                i = i + usize(1)
+            }
+        }
+        gi = gi + usize(1)
+    }
+    sort_hits_insertion_256(out, ts, n)
+}
+
+// ---- BvhTree Implementation (32B hot nodes + parallel parent/height) ----
+
+impl BvhTree {
+    fn new() -> BvhTree {
+        BvhTree {
+            nodes: [],
+            parents: [],
+            heights: [],
+            free_list: [],
+            root: NODE_NULL,
+            node_count: usize(0),
+            live_leaves: usize(0),
+            inserts_since_opt: usize(0),
+            reinserts_since_opt: usize(0),
+            has_optimized: false,
+            needs_optimize: false,
+            rebuild_indices: [],
+            rebuild_centroids: [],
+            rebuild_stack_lo: [],
+            rebuild_stack_hi: [],
+            rebuild_stack_slot: [],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.root = NODE_NULL
+        self.node_count = usize(0)
+        self.live_leaves = usize(0)
+        self.inserts_since_opt = usize(0)
+        self.reinserts_since_opt = usize(0)
+        self.has_optimized = false
+        self.needs_optimize = false
+        self.free_list = []
+    }
+
+    fn alloc_node(&mut self) -> u32 {
+        fl := usize(self.free_list.len)
+        if fl > usize(0) {
+            idx := self.free_list[fl - usize(1)]
+            _ := self.free_list.pop()
+            i := usize(idx)
+            unsafe {
+                up := self.nodes.as_ptr().cast<u32>().cast_mut().add(i.shl(usize(3)))
+                up.add(W_C1_OR_USER).write(u32(0))
+                up.add(W_META).write(u32(0))
+                self.parents.as_ptr().cast_mut().add(i).write(NODE_NULL)
+                self.heights.as_ptr().cast_mut().add(i).write(i32(-1))
+            }
+            return idx
+        }
+        idx := u32(self.node_count)
+        if self.node_count < usize(self.nodes.len) {
+            i := self.node_count
+            unsafe {
+                up := self.nodes.as_ptr().cast<u32>().cast_mut().add(i.shl(usize(3)))
+                up.add(W_C1_OR_USER).write(u32(0))
+                up.add(W_META).write(u32(0))
+                self.parents.as_ptr().cast_mut().add(i).write(NODE_NULL)
+                self.heights.as_ptr().cast_mut().add(i).write(i32(-1))
+            }
+        } else {
+            self.nodes.push(empty_node())
+            self.parents.push(NODE_NULL)
+            self.heights.push(i32(-1))
+        }
+        self.node_count = self.node_count + usize(1)
+        idx
+    }
+
+    @inline(always)
+    fn free_node(&mut self, idx: u32) {
+        i := usize(idx)
+        unsafe {
+            self.nodes.as_ptr().cast<u32>().cast_mut().add(i.shl(usize(3)) + W_META).write(u32(0))
+            self.parents.as_ptr().cast_mut().add(i).write(NODE_NULL)
+            self.heights.as_ptr().cast_mut().add(i).write(i32(-1))
+        }
+        self.free_list.push(idx)
+    }
+
+    @inline(always)
+    unsafe fn sync_internal_raw(base_u: *mut u32, hp: *mut i32, idx: usize) {
+        bu := base_u.add(idx.shl(usize(3)))
+        c1 := usize(bu.add(W_C1_OR_USER).read())
+        meta := bu.add(W_META).read()
+        c2 := usize(meta.bit_and(META_IDX_MASK))
+        u1 := base_u.add(c1.shl(usize(3)))
+        u2 := base_u.add(c2.shl(usize(3)))
+        f0 := bu.cast<f32>()
+        f1 := u1.cast<f32>()
+        f2 := u2.cast<f32>()
+        f0.add(F_MIN_X).write(if f1.add(F_MIN_X).read() <= f2.add(F_MIN_X).read() { f1.add(F_MIN_X).read() } else { f2.add(F_MIN_X).read() })
+        f0.add(F_MIN_Y).write(if f1.add(F_MIN_Y).read() <= f2.add(F_MIN_Y).read() { f1.add(F_MIN_Y).read() } else { f2.add(F_MIN_Y).read() })
+        f0.add(F_MIN_Z).write(if f1.add(F_MIN_Z).read() <= f2.add(F_MIN_Z).read() { f1.add(F_MIN_Z).read() } else { f2.add(F_MIN_Z).read() })
+        f0.add(F_MAX_X).write(if f1.add(F_MAX_X).read() >= f2.add(F_MAX_X).read() { f1.add(F_MAX_X).read() } else { f2.add(F_MAX_X).read() })
+        f0.add(F_MAX_Y).write(if f1.add(F_MAX_Y).read() >= f2.add(F_MAX_Y).read() { f1.add(F_MAX_Y).read() } else { f2.add(F_MAX_Y).read() })
+        f0.add(F_MAX_Z).write(if f1.add(F_MAX_Z).read() >= f2.add(F_MAX_Z).read() { f1.add(F_MAX_Z).read() } else { f2.add(F_MAX_Z).read() })
+        h1 := hp.add(c1).read()
+        h2 := hp.add(c2).read()
+        hp.add(idx).write(i32(1) + (if h1 >= h2 { h1 } else { h2 }))
+        act := u1.add(W_META).read().bit_or(u2.add(W_META).read()).bit_and(META_ACTIVE)
+        bu.add(W_META).write(u32(c2).bit_or(act))
+    }
+
+    // AVL rotation balancing (Box2D b2DynamicTree::Balance), 32B nodes + side arrays.
+    unsafe fn balance_raw(&mut self, base_u: *mut u32, pp: *mut u32, hp: *mut i32, i_a: u32) -> u32 {
+        a_idx := usize(i_a)
+        if hp.add(a_idx).read() < i32(2) {
+            return i_a
+        }
+
+        ua := base_u.add(a_idx.shl(usize(3)))
+        i_b := ua.add(W_C1_OR_USER).read()
+        i_c := ua.add(W_META).read().bit_and(META_IDX_MASK)
+        b_idx := usize(i_b)
+        c_idx := usize(i_c)
+        bal := hp.add(c_idx).read() - hp.add(b_idx).read()
+
+        if bal > i32(1) {
+            uc := base_u.add(c_idx.shl(usize(3)))
+            i_f := uc.add(W_C1_OR_USER).read()
+            i_g := uc.add(W_META).read().bit_and(META_IDX_MASK)
+            a_parent := pp.add(a_idx).read()
+
+            uc.add(W_C1_OR_USER).write(i_a)
+            pp.add(c_idx).write(a_parent)
+            pp.add(a_idx).write(i_c)
+
+            if a_parent != NODE_NULL {
+                up := base_u.add(usize(a_parent).shl(usize(3)))
+                if up.add(W_C1_OR_USER).read() == i_a {
+                    up.add(W_C1_OR_USER).write(i_c)
+                } else {
+                    up.add(W_META).write(i_c)
+                }
+            } else {
+                self.root = i_c
+            }
+
+            if hp.add(usize(i_f)).read() > hp.add(usize(i_g)).read() {
+                uc.add(W_META).write(i_f)
+                ua.add(W_META).write(i_g)
+                pp.add(usize(i_g)).write(i_a)
+            } else {
+                uc.add(W_META).write(i_g)
+                ua.add(W_META).write(i_f)
+                pp.add(usize(i_f)).write(i_a)
+            }
+            BvhTree::sync_internal_raw(base_u, hp, a_idx)
+            BvhTree::sync_internal_raw(base_u, hp, c_idx)
+            return i_c
+        }
+
+        if bal < i32(-1) {
+            ub := base_u.add(b_idx.shl(usize(3)))
+            i_d := ub.add(W_C1_OR_USER).read()
+            i_e := ub.add(W_META).read().bit_and(META_IDX_MASK)
+            a_parent := pp.add(a_idx).read()
+
+            ub.add(W_C1_OR_USER).write(i_a)
+            pp.add(b_idx).write(a_parent)
+            pp.add(a_idx).write(i_b)
+
+            if a_parent != NODE_NULL {
+                up := base_u.add(usize(a_parent).shl(usize(3)))
+                if up.add(W_C1_OR_USER).read() == i_a {
+                    up.add(W_C1_OR_USER).write(i_b)
+                } else {
+                    up.add(W_META).write(i_b)
+                }
+            } else {
+                self.root = i_b
+            }
+
+            if hp.add(usize(i_d)).read() > hp.add(usize(i_e)).read() {
+                ub.add(W_META).write(i_d)
+                ua.add(W_C1_OR_USER).write(i_e)
+                pp.add(usize(i_e)).write(i_a)
+            } else {
+                ub.add(W_META).write(i_e)
+                ua.add(W_C1_OR_USER).write(i_d)
+                pp.add(usize(i_d)).write(i_a)
+            }
+            BvhTree::sync_internal_raw(base_u, hp, a_idx)
+            BvhTree::sync_internal_raw(base_u, hp, b_idx)
+            return i_b
+        }
+
+        i_a
+    }
+
+    // SAH cost-heuristic leaf insertion + AVL rebalancing walk to root.
+    fn insert_leaf(&mut self, leaf: u32) {
+        self.live_leaves = self.live_leaves + usize(1)
+        if self.root == NODE_NULL {
+            self.root = leaf
+            unsafe {
+                self.parents.as_ptr().cast_mut().add(usize(leaf)).write(NODE_NULL)
+            }
+            return
+        }
+
+        mut sibling := self.root
+        unsafe {
+            base_r := self.nodes.as_ptr().cast<u32>()
+            lf := base_r.add(usize(leaf).shl(usize(3))).cast<f32>()
+            lx := lf.add(F_MIN_X).read()
+            ly := lf.add(F_MIN_Y).read()
+            lz := lf.add(F_MIN_Z).read()
+            hx := lf.add(F_MAX_X).read()
+            hy := lf.add(F_MAX_Y).read()
+            hz := lf.add(F_MAX_Z).read()
+
+            while true {
+                uc := base_r.add(usize(sibling).shl(usize(3)))
+                mc := uc.add(W_META).read()
+                if mc.bit_and(META_LEAF) != u32(0) { break }
+                fc := uc.cast<f32>()
+                c1 := uc.add(W_C1_OR_USER).read()
+                c2 := mc.bit_and(META_IDX_MASK)
+
+                cmin_x := fc.add(F_MIN_X).read()
+                cmin_y := fc.add(F_MIN_Y).read()
+                cmin_z := fc.add(F_MIN_Z).read()
+                cmax_x := fc.add(F_MAX_X).read()
+                cmax_y := fc.add(F_MAX_Y).read()
+                cmax_z := fc.add(F_MAX_Z).read()
+                cdx := cmax_x - cmin_x
+                cdy := cmax_y - cmin_y
+                cdz := cmax_z - cmin_z
+                area := cdx * (cdy + cdz) + cdy * cdz
+                udx := (if cmax_x >= hx { cmax_x } else { hx }) - (if cmin_x <= lx { cmin_x } else { lx })
+                udy := (if cmax_y >= hy { cmax_y } else { hy }) - (if cmin_y <= ly { cmin_y } else { ly })
+                udz := (if cmax_z >= hz { cmax_z } else { hz }) - (if cmin_z <= lz { cmin_z } else { lz })
+                combined_area := udx * (udy + udz) + udy * udz
+                cost := TWO_F32 * combined_area
+                inheritance_cost := TWO_F32 * (combined_area - area)
+
+                u1 := base_r.add(usize(c1).shl(usize(3)))
+                f1 := u1.cast<f32>()
+                a1x0 := f1.add(F_MIN_X).read()
+                a1y0 := f1.add(F_MIN_Y).read()
+                a1z0 := f1.add(F_MIN_Z).read()
+                a1x1 := f1.add(F_MAX_X).read()
+                a1y1 := f1.add(F_MAX_Y).read()
+                a1z1 := f1.add(F_MAX_Z).read()
+                u1dx := (if a1x1 >= hx { a1x1 } else { hx }) - (if a1x0 <= lx { a1x0 } else { lx })
+                u1dy := (if a1y1 >= hy { a1y1 } else { hy }) - (if a1y0 <= ly { a1y0 } else { ly })
+                u1dz := (if a1z1 >= hz { a1z1 } else { hz }) - (if a1z0 <= lz { a1z0 } else { lz })
+                ua1 := u1dx * (u1dy + u1dz) + u1dy * u1dz
+                cost1 := if u1.add(W_META).read().bit_and(META_LEAF) != u32(0) {
+                    ua1 + inheritance_cost
+                } else {
+                    d1x := a1x1 - a1x0
+                    d1y := a1y1 - a1y0
+                    d1z := a1z1 - a1z0
+                    (ua1 - (d1x * (d1y + d1z) + d1y * d1z)) + inheritance_cost
+                }
+
+                u2 := base_r.add(usize(c2).shl(usize(3)))
+                f2 := u2.cast<f32>()
+                a2x0 := f2.add(F_MIN_X).read()
+                a2y0 := f2.add(F_MIN_Y).read()
+                a2z0 := f2.add(F_MIN_Z).read()
+                a2x1 := f2.add(F_MAX_X).read()
+                a2y1 := f2.add(F_MAX_Y).read()
+                a2z1 := f2.add(F_MAX_Z).read()
+                u2dx := (if a2x1 >= hx { a2x1 } else { hx }) - (if a2x0 <= lx { a2x0 } else { lx })
+                u2dy := (if a2y1 >= hy { a2y1 } else { hy }) - (if a2y0 <= ly { a2y0 } else { ly })
+                u2dz := (if a2z1 >= hz { a2z1 } else { hz }) - (if a2z0 <= lz { a2z0 } else { lz })
+                ua2 := u2dx * (u2dy + u2dz) + u2dy * u2dz
+                cost2 := if u2.add(W_META).read().bit_and(META_LEAF) != u32(0) {
+                    ua2 + inheritance_cost
+                } else {
+                    d2x := a2x1 - a2x0
+                    d2y := a2y1 - a2y0
+                    d2z := a2z1 - a2z0
+                    (ua2 - (d2x * (d2y + d2z) + d2y * d2z)) + inheritance_cost
+                }
+
+                if cost < cost1 && cost < cost2 { break }
+                sibling = if cost1 < cost2 { c1 } else { c2 }
+            }
+        }
+
+        new_parent := self.alloc_node()
+        unsafe {
+            base_u := self.nodes.as_ptr().cast<u32>().cast_mut()
+            pp := self.parents.as_ptr().cast_mut()
+            hp := self.heights.as_ptr().cast_mut()
+            up := base_u.add(usize(new_parent).shl(usize(3)))
+            old_parent := pp.add(usize(sibling)).read()
+
+            pp.add(usize(new_parent)).write(old_parent)
+            up.add(W_C1_OR_USER).write(sibling)
+            up.add(W_META).write(leaf)
+            pp.add(usize(sibling)).write(new_parent)
+            pp.add(usize(leaf)).write(new_parent)
+            BvhTree::sync_internal_raw(base_u, hp, usize(new_parent))
+
+            if old_parent != NODE_NULL {
+                uop := base_u.add(usize(old_parent).shl(usize(3)))
+                if uop.add(W_C1_OR_USER).read() == sibling {
+                    uop.add(W_C1_OR_USER).write(new_parent)
+                } else {
+                    uop.add(W_META).write(new_parent)
+                }
+            } else {
+                self.root = new_parent
+            }
+
+            mut walk := pp.add(usize(leaf)).read()
+            while walk != NODE_NULL {
+                walk = self.balance_raw(base_u, pp, hp, walk)
+                wi := usize(walk)
+                bu := base_u.add(wi.shl(usize(3)))
+                wc1 := usize(bu.add(W_C1_OR_USER).read())
+                wc2 := usize(bu.add(W_META).read().bit_and(META_IDX_MASK))
+                wu1 := base_u.add(wc1.shl(usize(3)))
+                wu2 := base_u.add(wc2.shl(usize(3)))
+                wf0 := bu.cast<f32>()
+                wf1 := wu1.cast<f32>()
+                wf2 := wu2.cast<f32>()
+                wf0.add(F_MIN_X).write(if wf1.add(F_MIN_X).read() <= wf2.add(F_MIN_X).read() { wf1.add(F_MIN_X).read() } else { wf2.add(F_MIN_X).read() })
+                wf0.add(F_MIN_Y).write(if wf1.add(F_MIN_Y).read() <= wf2.add(F_MIN_Y).read() { wf1.add(F_MIN_Y).read() } else { wf2.add(F_MIN_Y).read() })
+                wf0.add(F_MIN_Z).write(if wf1.add(F_MIN_Z).read() <= wf2.add(F_MIN_Z).read() { wf1.add(F_MIN_Z).read() } else { wf2.add(F_MIN_Z).read() })
+                wf0.add(F_MAX_X).write(if wf1.add(F_MAX_X).read() >= wf2.add(F_MAX_X).read() { wf1.add(F_MAX_X).read() } else { wf2.add(F_MAX_X).read() })
+                wf0.add(F_MAX_Y).write(if wf1.add(F_MAX_Y).read() >= wf2.add(F_MAX_Y).read() { wf1.add(F_MAX_Y).read() } else { wf2.add(F_MAX_Y).read() })
+                wf0.add(F_MAX_Z).write(if wf1.add(F_MAX_Z).read() >= wf2.add(F_MAX_Z).read() { wf1.add(F_MAX_Z).read() } else { wf2.add(F_MAX_Z).read() })
+                h1 := hp.add(wc1).read()
+                h2 := hp.add(wc2).read()
+                hp.add(wi).write(i32(1) + (if h1 >= h2 { h1 } else { h2 }))
+                act := wu1.add(W_META).read().bit_or(wu2.add(W_META).read()).bit_and(META_ACTIVE)
+                bu.add(W_META).write(u32(wc2).bit_or(act))
+                walk = pp.add(wi).read()
+            }
+        }
+    }
+
+    fn remove_leaf(&mut self, leaf: u32) {
+        self.live_leaves = self.live_leaves - usize(1)
+        if leaf == self.root {
+            self.root = NODE_NULL
+            unsafe {
+                self.parents.as_ptr().cast_mut().add(usize(leaf)).write(NODE_NULL)
+            }
+            return
+        }
+
+        mut parent := NODE_NULL
+        unsafe {
+            base_u := self.nodes.as_ptr().cast<u32>().cast_mut()
+            pp := self.parents.as_ptr().cast_mut()
+            hp := self.heights.as_ptr().cast_mut()
+            parent = pp.add(usize(leaf)).read()
+            up := base_u.add(usize(parent).shl(usize(3)))
+            grand_parent := pp.add(usize(parent)).read()
+            c1 := up.add(W_C1_OR_USER).read()
+            c2 := up.add(W_META).read().bit_and(META_IDX_MASK)
+            sibling := if c1 == leaf { c2 } else { c1 }
+
+            if grand_parent != NODE_NULL {
+                ug := base_u.add(usize(grand_parent).shl(usize(3)))
+                if ug.add(W_C1_OR_USER).read() == parent {
+                    ug.add(W_C1_OR_USER).write(sibling)
+                } else {
+                    ug.add(W_META).write(sibling)
+                }
+                pp.add(usize(sibling)).write(grand_parent)
+                pp.add(usize(leaf)).write(NODE_NULL)
+
+                mut walk := grand_parent
+                while walk != NODE_NULL {
+                    walk = self.balance_raw(base_u, pp, hp, walk)
+                    BvhTree::sync_internal_raw(base_u, hp, usize(walk))
+                    walk = pp.add(usize(walk)).read()
+                }
+            } else {
+                self.root = sibling
+                pp.add(usize(sibling)).write(NODE_NULL)
+                pp.add(usize(leaf)).write(NODE_NULL)
+            }
+        }
+        self.free_node(parent)
+    }
+
+    fn propagate_active(&mut self, leaf: u32, active: bool) {
+        unsafe {
+            base_u := self.nodes.as_ptr().cast<u32>().cast_mut()
+            pp := self.parents.as_ptr()
+            lm := base_u.add(usize(leaf).shl(usize(3)) + W_META)
+            if active {
+                lm.write(lm.read().bit_or(META_ACTIVE))
+                mut walk := pp.add(usize(leaf)).read()
+                while walk != NODE_NULL {
+                    wm := base_u.add(usize(walk).shl(usize(3)) + W_META)
+                    wf := wm.read()
+                    if wf.bit_and(META_ACTIVE) != u32(0) { break }
+                    wm.write(wf.bit_or(META_ACTIVE))
+                    walk = pp.add(usize(walk)).read()
+                }
+            } else {
+                lm.write(lm.read().bit_and(META_ACTIVE.bit_not()))
+                mut walk := pp.add(usize(leaf)).read()
+                while walk != NODE_NULL {
+                    uw := base_u.add(usize(walk).shl(usize(3)))
+                    wm := uw.add(W_META)
+                    wf := wm.read()
+                    c1 := usize(uw.add(W_C1_OR_USER).read())
+                    c2 := usize(wf.bit_and(META_IDX_MASK))
+                    new_bit := base_u.add(c1.shl(usize(3)) + W_META).read()
+                        .bit_or(base_u.add(c2.shl(usize(3)) + W_META).read())
+                        .bit_and(META_ACTIVE)
+                    if new_bit == wf.bit_and(META_ACTIVE) { break }
+                    wm.write(if new_bit != u32(0) {
+                        wf.bit_or(META_ACTIVE)
+                    } else {
+                        wf.bit_and(META_ACTIVE.bit_not())
+                    })
+                    walk = pp.add(usize(walk)).read()
+                }
+            }
+        }
+    }
+
+    // Fast leaf removal for update() (no AVL rotation here since insert_leaf immediately rebalances).
+    fn remove_leaf_nobalance(&mut self, leaf: u32) {
+        self.live_leaves = self.live_leaves - usize(1)
+        if leaf == self.root {
+            self.root = NODE_NULL
+            unsafe {
+                self.parents.as_ptr().cast_mut().add(usize(leaf)).write(NODE_NULL)
+            }
+            return
+        }
+
+        mut parent := NODE_NULL
+        unsafe {
+            base_u := self.nodes.as_ptr().cast<u32>().cast_mut()
+            pp := self.parents.as_ptr().cast_mut()
+            hp := self.heights.as_ptr().cast_mut()
+            parent = pp.add(usize(leaf)).read()
+            up := base_u.add(usize(parent).shl(usize(3)))
+            grand_parent := pp.add(usize(parent)).read()
+            c1 := up.add(W_C1_OR_USER).read()
+            c2 := up.add(W_META).read().bit_and(META_IDX_MASK)
+            sibling := if c1 == leaf { c2 } else { c1 }
+
+            if grand_parent != NODE_NULL {
+                ug := base_u.add(usize(grand_parent).shl(usize(3)))
+                if ug.add(W_C1_OR_USER).read() == parent {
+                    ug.add(W_C1_OR_USER).write(sibling)
+                } else {
+                    ug.add(W_META).write(sibling)
+                }
+                pp.add(usize(sibling)).write(grand_parent)
+                pp.add(usize(leaf)).write(NODE_NULL)
+
+                mut walk := grand_parent
+                while walk != NODE_NULL {
+                    wi := usize(walk)
+                    bu := base_u.add(wi.shl(usize(3)))
+                    wc1 := usize(bu.add(W_C1_OR_USER).read())
+                    wc2 := usize(bu.add(W_META).read().bit_and(META_IDX_MASK))
+                    wu1 := base_u.add(wc1.shl(usize(3)))
+                    wu2 := base_u.add(wc2.shl(usize(3)))
+                    wf0 := bu.cast<f32>()
+                    wf1 := wu1.cast<f32>()
+                    wf2 := wu2.cast<f32>()
+                    wf0.add(F_MIN_X).write(if wf1.add(F_MIN_X).read() <= wf2.add(F_MIN_X).read() { wf1.add(F_MIN_X).read() } else { wf2.add(F_MIN_X).read() })
+                    wf0.add(F_MIN_Y).write(if wf1.add(F_MIN_Y).read() <= wf2.add(F_MIN_Y).read() { wf1.add(F_MIN_Y).read() } else { wf2.add(F_MIN_Y).read() })
+                    wf0.add(F_MIN_Z).write(if wf1.add(F_MIN_Z).read() <= wf2.add(F_MIN_Z).read() { wf1.add(F_MIN_Z).read() } else { wf2.add(F_MIN_Z).read() })
+                    wf0.add(F_MAX_X).write(if wf1.add(F_MAX_X).read() >= wf2.add(F_MAX_X).read() { wf1.add(F_MAX_X).read() } else { wf2.add(F_MAX_X).read() })
+                    wf0.add(F_MAX_Y).write(if wf1.add(F_MAX_Y).read() >= wf2.add(F_MAX_Y).read() { wf1.add(F_MAX_Y).read() } else { wf2.add(F_MAX_Y).read() })
+                    wf0.add(F_MAX_Z).write(if wf1.add(F_MAX_Z).read() >= wf2.add(F_MAX_Z).read() { wf1.add(F_MAX_Z).read() } else { wf2.add(F_MAX_Z).read() })
+                    h1 := hp.add(wc1).read()
+                    h2 := hp.add(wc2).read()
+                    hp.add(wi).write(i32(1) + (if h1 >= h2 { h1 } else { h2 }))
+                    act := wu1.add(W_META).read().bit_or(wu2.add(W_META).read()).bit_and(META_ACTIVE)
+                    bu.add(W_META).write(u32(wc2).bit_or(act))
+                    walk = pp.add(wi).read()
+                }
+            } else {
+                self.root = sibling
+                pp.add(usize(sibling)).write(NODE_NULL)
+                pp.add(usize(leaf)).write(NODE_NULL)
+            }
+        }
+        self.free_node(parent)
+    }
+
+    // Top-down iterative spatial-median rebuild keeping existing leaf node indices intact.
+    fn optimize(&mut self) {
+        self.needs_optimize = false
+        self.has_optimized = true
+        self.inserts_since_opt = usize(0)
+        self.reinserts_since_opt = usize(0)
+        if self.live_leaves <= usize(2) { return }
+
+        self.rebuild_indices = []
+        self.free_list = []
+        mut i := usize(0)
+        unsafe {
+            base_u := self.nodes.as_ptr().cast<u32>().cast_mut()
+            pp := self.parents.as_ptr().cast_mut()
+            hp := self.heights.as_ptr().cast_mut()
+            while i < self.node_count {
+                um := base_u.add(i.shl(usize(3)) + W_META)
+                m := um.read()
+                h := hp.add(i).read()
+                if m.bit_and(META_LEAF) != u32(0) && h >= i32(0) {
+                    self.rebuild_indices.push(u32(i))
+                } else {
+                    hp.add(i).write(i32(-1))
+                    pp.add(i).write(NODE_NULL)
+                    um.write(u32(0))
+                    self.free_list.push(u32(i))
+                }
+                i = i + usize(1)
+            }
+        }
+        n := usize(self.rebuild_indices.len)
+        if n <= usize(2) { return }
+
+        need_c := self.node_count * usize(3)
+        while usize(self.rebuild_centroids.len) < need_c {
+            self.rebuild_centroids.push(ZERO_F32)
+        }
+        half := f32(0.5)
+        unsafe {
+            base_f := self.nodes.as_ptr().cast<f32>()
+            cp := self.rebuild_centroids.as_ptr().cast_mut()
+            ip := self.rebuild_indices.as_ptr()
+            i = usize(0)
+            while i < n {
+                ni := usize(ip.add(i).read())
+                nf := base_f.add(ni.shl(usize(3)))
+                cb := cp.add(ni * usize(3))
+                cb.write((nf.add(F_MIN_X).read() + nf.add(F_MAX_X).read()) * half)
+                cb.add(usize(1)).write((nf.add(F_MIN_Y).read() + nf.add(F_MAX_Y).read()) * half)
+                cb.add(usize(2)).write((nf.add(F_MIN_Z).read() + nf.add(F_MAX_Z).read()) * half)
+                i = i + usize(1)
+            }
+        }
+
+        self.rebuild_stack_lo = []
+        self.rebuild_stack_hi = []
+        self.rebuild_stack_slot = []
+        root_idx := self.alloc_node()
+        self.root = root_idx
+        unsafe {
+            self.parents.as_ptr().cast_mut().add(usize(root_idx)).write(NODE_NULL)
+        }
+        self.rebuild_stack_lo.push(usize(0))
+        self.rebuild_stack_hi.push(n)
+        self.rebuild_stack_slot.push(root_idx)
+
+        mut internal_order: []u32 = []
+
+        while usize(self.rebuild_stack_lo.len) > usize(0) {
+            lo := self.rebuild_stack_lo.pop()
+            hi := self.rebuild_stack_hi.pop()
+            slot := self.rebuild_stack_slot.pop()
+            internal_order.push(slot)
+
+            mut cx_min := f32(1.0e30)
+            mut cy_min := f32(1.0e30)
+            mut cz_min := f32(1.0e30)
+            mut cx_max := f32(-1.0e30)
+            mut cy_max := f32(-1.0e30)
+            mut cz_max := f32(-1.0e30)
+            mut k := lo
+            unsafe {
+                cp := self.rebuild_centroids.as_ptr()
+                ip := self.rebuild_indices.as_ptr()
+                while k < hi {
+                    cb := cp.add(usize(ip.add(k).read()) * usize(3))
+                    cx := cb.read()
+                    cy := cb.add(usize(1)).read()
+                    cz := cb.add(usize(2)).read()
+                    if cx < cx_min { cx_min = cx }
+                    if cy < cy_min { cy_min = cy }
+                    if cz < cz_min { cz_min = cz }
+                    if cx > cx_max { cx_max = cx }
+                    if cy > cy_max { cy_max = cy }
+                    if cz > cz_max { cz_max = cz }
+                    k = k + usize(1)
+                }
+            }
+
+            ex := cx_max - cx_min
+            ey := cy_max - cy_min
+            ez := cz_max - cz_min
+            axis := if ex >= ey && ex >= ez {
+                usize(0)
+            } else if ey >= ez {
+                usize(1)
+            } else {
+                usize(2)
+            }
+
+            mid := (lo + hi) / usize(2)
+            pivot_c := if axis == usize(0) {
+                (cx_min + cx_max) * half
+            } else if axis == usize(1) {
+                (cy_min + cy_max) * half
+            } else {
+                (cz_min + cz_max) * half
+            }
+            mut l := lo
+            mut r := hi
+            unsafe {
+                cp := self.rebuild_centroids.as_ptr()
+                ip := self.rebuild_indices.as_ptr().cast_mut()
+                while l < r {
+                    vl := ip.add(l).read()
+                    if cp.add(usize(vl) * usize(3) + axis).read() <= pivot_c {
+                        l = l + usize(1)
+                    } else {
+                        r = r - usize(1)
+                        ip.add(l).write(ip.add(r).read())
+                        ip.add(r).write(vl)
+                    }
+                }
+            }
+            split := if l == lo || l == hi { mid } else { l }
+
+            if split - lo == usize(1) {
+                c1 := self.rebuild_indices[lo]
+                unsafe {
+                    self.nodes.as_ptr().cast<u32>().cast_mut().add(usize(slot).shl(usize(3)) + W_C1_OR_USER).write(c1)
+                    self.parents.as_ptr().cast_mut().add(usize(c1)).write(slot)
+                }
+            } else {
+                c1 := self.alloc_node()
+                unsafe {
+                    self.nodes.as_ptr().cast<u32>().cast_mut().add(usize(slot).shl(usize(3)) + W_C1_OR_USER).write(c1)
+                    self.parents.as_ptr().cast_mut().add(usize(c1)).write(slot)
+                }
+                self.rebuild_stack_lo.push(lo)
+                self.rebuild_stack_hi.push(split)
+                self.rebuild_stack_slot.push(c1)
+            }
+
+            if hi - split == usize(1) {
+                c2 := self.rebuild_indices[split]
+                unsafe {
+                    self.nodes.as_ptr().cast<u32>().cast_mut().add(usize(slot).shl(usize(3)) + W_META).write(c2)
+                    self.parents.as_ptr().cast_mut().add(usize(c2)).write(slot)
+                }
+            } else {
+                c2 := self.alloc_node()
+                unsafe {
+                    self.nodes.as_ptr().cast<u32>().cast_mut().add(usize(slot).shl(usize(3)) + W_META).write(c2)
+                    self.parents.as_ptr().cast_mut().add(usize(c2)).write(slot)
+                }
+                self.rebuild_stack_lo.push(split)
+                self.rebuild_stack_hi.push(hi)
+                self.rebuild_stack_slot.push(c2)
+            }
+        }
+
+        unsafe {
+            base_u := self.nodes.as_ptr().cast<u32>().cast_mut()
+            hp := self.heights.as_ptr().cast_mut()
+            op := internal_order.as_ptr()
+            mut ri := usize(internal_order.len)
+            while ri > usize(0) {
+                ri = ri - usize(1)
+                BvhTree::sync_internal_raw(base_u, hp, usize(op.add(ri).read()))
+            }
+        }
+    }
+}
+
+// ---- Broadphase Implementation ----
+
+impl Broadphase {
+    pub fn new(margin: f32) -> Broadphase {
+        Broadphase::with_capacity(margin, usize(0))
+    }
+
+    pub fn with_capacity(margin: f32, capacity: usize) -> Broadphase {
+        safe_m := if is_finite_f32(margin) && margin >= ZERO_F32 { margin } else { ZERO_F32 }
+        mut bp := Broadphase {
+            static_tree: BvhTree::new(),
+            dynamic_tree: BvhTree::new(),
+            static_qbvh: [],
+            static_qbvh_root: NODE_NULL,
+            proxies: [],
+            free_proxies: [],
+            proxy_live: usize(0),
+            margin: safe_m,
+            pairs: [],
+            pair_count: usize(0),
+            self_stack: [],
+            cross_stack_a: [],
+            cross_stack_b: [],
+            sap_order: [],
+            sap_a0: [],
+            sap_a1: [],
+            sap_b0: [],
+            sap_b1: [],
+            sap_c0: [],
+            sap_c1: [],
+            sap_uid: [],
+            sap_act: [],
+            sap_axis: usize(0),
+            sap_dirty_topo: true,
+            sap_inited: false,
+        }
+        if capacity > usize(0) {
+            bp.reserve(capacity)
+        }
+        bp
+    }
+
+    pub fn reserve(&mut self, capacity: usize) {
+        mut stack_cap := capacity * usize(2)
+        if stack_cap < usize(512) { stack_cap = usize(512) }
+        while usize(self.self_stack.len) < stack_cap {
+            self.self_stack.push(u32(0))
+        }
+        while usize(self.cross_stack_a.len) < stack_cap {
+            self.cross_stack_a.push(u32(0))
+            self.cross_stack_b.push(u32(0))
+        }
+        pair_cap := capacity * usize(4)
+        while usize(self.pairs.len) < pair_cap {
+            self.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.static_tree.clear()
+        self.dynamic_tree.clear()
+        self.static_qbvh = []
+        self.static_qbvh_root = NODE_NULL
+        self.proxies = []
+        self.free_proxies = []
+        self.proxy_live = usize(0)
+        self.pair_count = usize(0)
+        self.sap_order = []
+        self.sap_dirty_topo = true
+        self.sap_inited = false
+    }
+
+    pub fn set_margin(&mut self, margin: f32) {
+        if is_finite_f32(margin) && margin >= ZERO_F32 {
+            self.margin = margin
+        }
+    }
+
+    pub fn proxy_count(&self) -> usize { self.proxy_live }
+
+    pub fn is_valid_proxy(&self, proxy_id: u32) -> bool {
+        idx := usize(proxy_id)
+        idx < usize(self.proxies.len) && self.proxies[idx].flags.bit_and(PROXY_FLAG_ALIVE) != u32(0)
+    }
+
+    pub fn get_user_id(&self, proxy_id: u32) -> u32 {
+        if !self.is_valid_proxy(proxy_id) { return INVALID_INDEX }
+        self.proxies[usize(proxy_id)].user_id
+    }
+
+    pub fn is_static(&self, proxy_id: u32) -> bool {
+        if !self.is_valid_proxy(proxy_id) { return false }
+        self.proxies[usize(proxy_id)].flags.bit_and(PROXY_FLAG_STATIC) != u32(0)
+    }
+
+    pub fn is_active(&self, proxy_id: u32) -> bool {
+        if !self.is_valid_proxy(proxy_id) { return false }
+        self.proxies[usize(proxy_id)].flags.bit_and(PROXY_FLAG_ACTIVE) != u32(0)
+    }
+
+    pub fn get_tight_aabb(&self, proxy_id: u32) -> Aabb {
+        p := self.proxies[usize(proxy_id)]
+        Aabb::from_vec3(
+            Vec3::new(p.tight_min_x, p.tight_min_y, p.tight_min_z),
+            Vec3::new(p.tight_max_x, p.tight_max_y, p.tight_max_z),
+        )
+    }
+
+    pub fn get_fat_aabb(&self, proxy_id: u32) -> Aabb {
+        p := self.proxies[usize(proxy_id)]
+        ni := usize(p.node_idx)
+        n := if p.flags.bit_and(PROXY_FLAG_STATIC) != u32(0) {
+            self.static_tree.nodes[ni]
+        } else {
+            self.dynamic_tree.nodes[ni]
+        }
+        Aabb::from_vec3(
+            Vec3::new(n.min_x, n.min_y, n.min_z),
+            Vec3::new(n.max_x, n.max_y, n.max_z),
+        )
+    }
+
+    pub fn insert(&mut self, user_id: u32, aabb: Aabb, is_static: bool) -> u32 {
+        (lx, ly, lz, hx, hy, hz) := sanitize_bounds(&aabb)
+        proxy_id := if usize(self.free_proxies.len) > usize(0) {
+            self.free_proxies.pop()
+        } else {
+            pid := u32(self.proxies.len)
+            self.proxies.push(Proxy {
+                tight_min_x: ZERO_F32, tight_min_y: ZERO_F32, tight_min_z: ZERO_F32,
+                tight_max_x: ZERO_F32, tight_max_y: ZERO_F32, tight_max_z: ZERO_F32,
+                user_id: u32(0), node_idx: NODE_NULL, flags: u32(0), pad: u32(0),
+            })
+            pid
+        }
+
+        mut node_idx := NODE_NULL
+        mut pflags := PROXY_FLAG_ALIVE
+        if is_static {
+            self.static_qbvh_root = NODE_NULL
+            pflags = pflags.bit_or(PROXY_FLAG_STATIC)
+            node_idx = self.static_tree.alloc_node()
+            ni := usize(node_idx)
+            unsafe {
+                up := self.static_tree.nodes.as_ptr().cast<u32>().cast_mut().add(ni.shl(usize(3)))
+                fp := up.cast<f32>()
+                fp.add(F_MIN_X).write(lx)
+                fp.add(F_MIN_Y).write(ly)
+                fp.add(F_MIN_Z).write(lz)
+                fp.add(F_MAX_X).write(hx)
+                fp.add(F_MAX_Y).write(hy)
+                fp.add(F_MAX_Z).write(hz)
+                up.add(W_C1_OR_USER).write(user_id)
+                up.add(W_META).write(META_LEAF.bit_or(proxy_id))
+                self.static_tree.heights.as_ptr().cast_mut().add(ni).write(i32(0))
+            }
+            self.static_tree.insert_leaf(node_idx)
+        } else {
+            pflags = pflags.bit_or(PROXY_FLAG_ACTIVE)
+            m := self.margin
+            node_idx = self.dynamic_tree.alloc_node()
+            ni := usize(node_idx)
+            unsafe {
+                up := self.dynamic_tree.nodes.as_ptr().cast<u32>().cast_mut().add(ni.shl(usize(3)))
+                fp := up.cast<f32>()
+                fp.add(F_MIN_X).write((lx - m) + ZERO_F32)
+                fp.add(F_MIN_Y).write((ly - m) + ZERO_F32)
+                fp.add(F_MIN_Z).write((lz - m) + ZERO_F32)
+                fp.add(F_MAX_X).write((hx + m) + ZERO_F32)
+                fp.add(F_MAX_Y).write((hy + m) + ZERO_F32)
+                fp.add(F_MAX_Z).write((hz + m) + ZERO_F32)
+                up.add(W_C1_OR_USER).write(user_id)
+                up.add(W_META).write(META_LEAF.bit_or(META_ACTIVE).bit_or(proxy_id))
+                self.dynamic_tree.heights.as_ptr().cast_mut().add(ni).write(i32(0))
+            }
+            self.dynamic_tree.insert_leaf(node_idx)
+            self.sap_dirty_topo = true
+            self.dynamic_tree.inserts_since_opt = self.dynamic_tree.inserts_since_opt + usize(1)
+            if self.dynamic_tree.live_leaves >= AUTO_OPT_MIN_LEAVES &&
+                (!self.dynamic_tree.has_optimized ||
+                    self.dynamic_tree.inserts_since_opt * usize(2) >= self.dynamic_tree.live_leaves)
+            {
+                self.dynamic_tree.needs_optimize = true
+            }
+        }
+
+        self.proxies[usize(proxy_id)] = Proxy {
+            tight_min_x: lx, tight_min_y: ly, tight_min_z: lz,
+            tight_max_x: hx, tight_max_y: hy, tight_max_z: hz,
+            user_id: user_id, node_idx: node_idx, flags: pflags, pad: u32(0),
+        }
+        self.proxy_live = self.proxy_live + usize(1)
+        proxy_id
+    }
+
+    pub fn update(&mut self, proxy_id: u32, aabb: Aabb, displacement: Vec3) -> bool {
+        pi := usize(proxy_id)
+        if pi >= usize(self.proxies.len) { return false }
+        unsafe {
+            pp := self.proxies.as_ptr().cast<u32>().cast_mut().add(pi * PROXY_WORDS)
+            pflags := pp.add(usize(8)).read()
+            if pflags.bit_and(PROXY_FLAG_ALIVE) == u32(0) { return false }
+            node_idx := pp.add(usize(7)).read()
+            ni := usize(node_idx)
+            (lx, ly, lz, hx, hy, hz) := sanitize_bounds(&aabb)
+            pf := pp.cast<f32>()
+            pf.write(lx)
+            pf.add(usize(1)).write(ly)
+            pf.add(usize(2)).write(lz)
+            pf.add(usize(3)).write(hx)
+            pf.add(usize(4)).write(hy)
+            pf.add(usize(5)).write(hz)
+
+            if pflags.bit_and(PROXY_FLAG_STATIC) != u32(0) {
+                nf := self.static_tree.nodes.as_ptr().cast<f32>().add(ni.shl(usize(3)))
+                if nf.add(F_MIN_X).read() == lx && nf.add(F_MIN_Y).read() == ly &&
+                    nf.add(F_MIN_Z).read() == lz && nf.add(F_MAX_X).read() == hx &&
+                    nf.add(F_MAX_Y).read() == hy && nf.add(F_MAX_Z).read() == hz
+                {
+                    return false
+                }
+                self.static_qbvh_root = NODE_NULL
+                self.static_tree.remove_leaf(node_idx)
+                nu := self.static_tree.nodes.as_ptr().cast<u32>().cast_mut().add(ni.shl(usize(3)))
+                nfw := nu.cast<f32>()
+                nfw.add(F_MIN_X).write(lx)
+                nfw.add(F_MIN_Y).write(ly)
+                nfw.add(F_MIN_Z).write(lz)
+                nfw.add(F_MAX_X).write(hx)
+                nfw.add(F_MAX_Y).write(hy)
+                nfw.add(F_MAX_Z).write(hz)
+                nu.add(W_META).write(META_LEAF.bit_or(proxy_id))
+                self.static_tree.heights.as_ptr().cast_mut().add(ni).write(i32(0))
+                self.static_tree.insert_leaf(node_idx)
+                return true
+            }
+
+            nf := self.dynamic_tree.nodes.as_ptr().cast<f32>().cast_mut().add(ni.shl(usize(3)))
+            if nf.add(F_MIN_X).read() <= lx && nf.add(F_MIN_Y).read() <= ly &&
+                nf.add(F_MIN_Z).read() <= lz && nf.add(F_MAX_X).read() >= hx &&
+                nf.add(F_MAX_Y).read() >= hy && nf.add(F_MAX_Z).read() >= hz
+            {
+                return false
+            }
+
+            m := self.margin
+            mut fx0 := lx - m
+            mut fy0 := ly - m
+            mut fz0 := lz - m
+            mut fx1 := hx + m
+            mut fy1 := hy + m
+            mut fz1 := hz + m
+            dx := sanitize_f32(displacement.x) * DISP_MULT
+            dy := sanitize_f32(displacement.y) * DISP_MULT
+            dz := sanitize_f32(displacement.z) * DISP_MULT
+            if dx < ZERO_F32 { fx0 = fx0 + dx } else { fx1 = fx1 + dx }
+            if dy < ZERO_F32 { fy0 = fy0 + dy } else { fy1 = fy1 + dy }
+            if dz < ZERO_F32 { fz0 = fz0 + dz } else { fz1 = fz1 + dz }
+            fx0 = fx0 + ZERO_F32
+            fy0 = fy0 + ZERO_F32
+            fz0 = fz0 + ZERO_F32
+            fx1 = fx1 + ZERO_F32
+            fy1 = fy1 + ZERO_F32
+            fz1 = fz1 + ZERO_F32
+
+            // Fast upward expand-only refit for large dynamic trees on local motion (no teleport):
+            // stops at the first ancestor that already contains the new fat AABB (avg ~1-2 hops vs 42!).
+            // Periodic optimize() every 4*live_leaves refits restores spatial tightness and balance.
+            old_fx0 := nf.add(F_MIN_X).read()
+            old_fy0 := nf.add(F_MIN_Y).read()
+            old_fz0 := nf.add(F_MIN_Z).read()
+            old_fx1 := nf.add(F_MAX_X).read()
+            old_fy1 := nf.add(F_MAX_Y).read()
+            old_fz1 := nf.add(F_MAX_Z).read()
+            is_local := aabb_overlap_raw(old_fx0, old_fy0, old_fz0, old_fx1, old_fy1, old_fz1, fx0, fy0, fz0, fx1, fy1, fz1)
+            if is_local && self.dynamic_tree.live_leaves >= AUTO_OPT_MIN_LEAVES {
+                nf.add(F_MIN_X).write(fx0)
+                nf.add(F_MIN_Y).write(fy0)
+                nf.add(F_MIN_Z).write(fz0)
+                nf.add(F_MAX_X).write(fx1)
+                nf.add(F_MAX_Y).write(fy1)
+                nf.add(F_MAX_Z).write(fz1)
+                pp_par := self.dynamic_tree.parents.as_ptr()
+                nodes_f := self.dynamic_tree.nodes.as_ptr().cast<f32>().cast_mut()
+                mut walk := pp_par.add(ni).read()
+                while walk != NODE_NULL {
+                    wi := usize(walk)
+                    pf_w := nodes_f.add(wi.shl(usize(3)))
+                    mut changed := false
+                    wx0 := pf_w.add(F_MIN_X).read()
+                    if fx0 < wx0 { pf_w.add(F_MIN_X).write(fx0); changed = true }
+                    wy0 := pf_w.add(F_MIN_Y).read()
+                    if fy0 < wy0 { pf_w.add(F_MIN_Y).write(fy0); changed = true }
+                    wz0 := pf_w.add(F_MIN_Z).read()
+                    if fz0 < wz0 { pf_w.add(F_MIN_Z).write(fz0); changed = true }
+                    wx1 := pf_w.add(F_MAX_X).read()
+                    if fx1 > wx1 { pf_w.add(F_MAX_X).write(fx1); changed = true }
+                    wy1 := pf_w.add(F_MAX_Y).read()
+                    if fy1 > wy1 { pf_w.add(F_MAX_Y).write(fy1); changed = true }
+                    wz1 := pf_w.add(F_MAX_Z).read()
+                    if fz1 > wz1 { pf_w.add(F_MAX_Z).write(fz1); changed = true }
+                    if !changed { break }
+                    walk = pp_par.add(wi).read()
+                }
+                self.dynamic_tree.reinserts_since_opt = self.dynamic_tree.reinserts_since_opt + usize(1)
+                return true
+            }
+
+            self.dynamic_tree.remove_leaf_nobalance(node_idx)
+            nu := self.dynamic_tree.nodes.as_ptr().cast<u32>().cast_mut().add(ni.shl(usize(3)))
+            nfw := nu.cast<f32>()
+            nfw.add(F_MIN_X).write(fx0)
+            nfw.add(F_MIN_Y).write(fy0)
+            nfw.add(F_MIN_Z).write(fz0)
+            nfw.add(F_MAX_X).write(fx1)
+            nfw.add(F_MAX_Y).write(fy1)
+            nfw.add(F_MAX_Z).write(fz1)
+            leaf_active := if pflags.bit_and(PROXY_FLAG_ACTIVE) != u32(0) { META_ACTIVE } else { u32(0) }
+            nu.add(W_META).write(META_LEAF.bit_or(leaf_active).bit_or(proxy_id))
+            self.dynamic_tree.heights.as_ptr().cast_mut().add(ni).write(i32(0))
+            self.dynamic_tree.insert_leaf(node_idx)
+            self.dynamic_tree.reinserts_since_opt = self.dynamic_tree.reinserts_since_opt + usize(1)
+            true
+        }
+    }
+
+    pub fn remove(&mut self, proxy_id: u32) {
+        if !self.is_valid_proxy(proxy_id) { return }
+        pi := usize(proxy_id)
+        pflags := self.proxies[pi].flags
+        node_idx := self.proxies[pi].node_idx
+        if pflags.bit_and(PROXY_FLAG_STATIC) != u32(0) {
+            self.static_qbvh_root = NODE_NULL
+            self.static_tree.remove_leaf(node_idx)
+            self.static_tree.free_node(node_idx)
+        } else {
+            self.dynamic_tree.remove_leaf(node_idx)
+            self.dynamic_tree.free_node(node_idx)
+            self.sap_dirty_topo = true
+        }
+        self.proxies[pi].flags = u32(0)
+        self.proxies[pi].node_idx = NODE_NULL
+        self.free_proxies.push(proxy_id)
+        self.proxy_live = self.proxy_live - usize(1)
+    }
+
+    pub fn set_active(&mut self, proxy_id: u32, active: bool) {
+        if !self.is_valid_proxy(proxy_id) { return }
+        pi := usize(proxy_id)
+        pflags := self.proxies[pi].flags
+        if pflags.bit_and(PROXY_FLAG_STATIC) != u32(0) { return }
+        was_active := pflags.bit_and(PROXY_FLAG_ACTIVE) != u32(0)
+        if was_active == active { return }
+        if active {
+            self.proxies[pi].flags = pflags.bit_or(PROXY_FLAG_ACTIVE)
+        } else {
+            self.proxies[pi].flags = pflags.bit_and(PROXY_FLAG_ACTIVE.bit_not())
+        }
+        self.dynamic_tree.propagate_active(self.proxies[pi].node_idx, active)
+    }
+
+    fn empty_qbvh_node() -> QbvhNode {
+        QbvhNode {
+            min_x0: ZERO_F32, min_x1: ZERO_F32, min_x2: ZERO_F32, min_x3: ZERO_F32,
+            min_y0: ZERO_F32, min_y1: ZERO_F32, min_y2: ZERO_F32, min_y3: ZERO_F32,
+            min_z0: ZERO_F32, min_z1: ZERO_F32, min_z2: ZERO_F32, min_z3: ZERO_F32,
+            max_x0: ZERO_F32, max_x1: ZERO_F32, max_x2: ZERO_F32, max_x3: ZERO_F32,
+            max_y0: ZERO_F32, max_y1: ZERO_F32, max_y2: ZERO_F32, max_y3: ZERO_F32,
+            max_z0: ZERO_F32, max_z1: ZERO_F32, max_z2: ZERO_F32, max_z3: ZERO_F32,
+            child0: NODE_NULL, child1: NODE_NULL, child2: NODE_NULL, child3: NODE_NULL,
+            meta: u32(0), pad0: u32(0), pad1: u32(0), pad2: u32(0),
+        }
+    }
+
+    // Collapses static_tree leaves into a cache-line-aligned 4-wide SoA QBVH using 16-bin SAH
+    // binary partitioning followed by largest-area child expansion (Embree/Jolt style).
+    // Invalidated on static insert/update/remove/clear.
+    fn build_static_qbvh(&mut self) {
+        self.static_qbvh_root = NODE_NULL
+        n := self.static_tree.live_leaves
+        if n == usize(0) || self.static_tree.root == NODE_NULL { return }
+
+        // Gather all static leaf bounds + centroids.
+        mut bx0: []f32 = []
+        mut by0: []f32 = []
+        mut bz0: []f32 = []
+        mut bx1: []f32 = []
+        mut by1: []f32 = []
+        mut bz1: []f32 = []
+        mut cx: []f32 = []
+        mut cy: []f32 = []
+        mut cz: []f32 = []
+        mut uids: []u32 = []
+        mut idx: []u32 = []
+        half := f32(0.5)
+        unsafe {
+            s_u := self.static_tree.nodes.as_ptr().cast<u32>()
+            s_nc := self.static_tree.node_count
+            mut ni := usize(0)
+            while ni < s_nc {
+                nu := s_u.add(ni.shl(usize(3)))
+                if nu.add(W_META).read().bit_and(META_LEAF) != u32(0) {
+                    nf := nu.cast<f32>()
+                    x0 := nf.add(F_MIN_X).read()
+                    y0 := nf.add(F_MIN_Y).read()
+                    z0 := nf.add(F_MIN_Z).read()
+                    x1 := nf.add(F_MAX_X).read()
+                    y1 := nf.add(F_MAX_Y).read()
+                    z1 := nf.add(F_MAX_Z).read()
+                    idx.push(u32(uids.len))
+                    uids.push(nu.add(W_C1_OR_USER).read())
+                    bx0.push(x0); by0.push(y0); bz0.push(z0)
+                    bx1.push(x1); by1.push(y1); bz1.push(z1)
+                    cx.push((x0 + x1) * half)
+                    cy.push((y0 + y1) * half)
+                    cz.push((z0 + z1) * half)
+                }
+                ni = ni + usize(1)
+            }
+        }
+        leaf_n := usize(uids.len)
+        if leaf_n == usize(0) { return }
+
+        // Build binary 16-bin SAH BVH in flat arrays.
+        mut n_x0: []f32 = []; mut n_y0: []f32 = []; mut n_z0: []f32 = []
+        mut n_x1: []f32 = []; mut n_y1: []f32 = []; mut n_z1: []f32 = []
+        mut n_c1: []u32 = []; mut n_c2: []u32 = []; mut n_leaf: []u8 = []
+        n_x0.push(ZERO_F32); n_y0.push(ZERO_F32); n_z0.push(ZERO_F32)
+        n_x1.push(ZERO_F32); n_y1.push(ZERO_F32); n_z1.push(ZERO_F32)
+        n_c1.push(u32(0)); n_c2.push(u32(0)); n_leaf.push(u8(0))
+
+        mut s_lo: []usize = []
+        mut s_hi: []usize = []
+        mut s_slot: []usize = []
+        s_lo.push(usize(0)); s_hi.push(leaf_n); s_slot.push(usize(0))
+
+        while usize(s_lo.len) > usize(0) {
+            lo := s_lo.pop()
+            hi := s_hi.pop()
+            slot := s_slot.pop()
+            cnt := hi - lo
+            mut x0 := INF_T; mut y0 := INF_T; mut z0 := INF_T
+            mut x1 := -INF_T; mut y1 := -INF_T; mut z1 := -INF_T
+            mut cx0 := INF_T; mut cy0 := INF_T; mut cz0 := INF_T
+            mut cx1 := -INF_T; mut cy1 := -INF_T; mut cz1 := -INF_T
+            mut k := lo
+            while k < hi {
+                id := usize(idx[k])
+                if bx0[id] < x0 { x0 = bx0[id] }; if by0[id] < y0 { y0 = by0[id] }; if bz0[id] < z0 { z0 = bz0[id] }
+                if bx1[id] > x1 { x1 = bx1[id] }; if by1[id] > y1 { y1 = by1[id] }; if bz1[id] > z1 { z1 = bz1[id] }
+                if cx[id] < cx0 { cx0 = cx[id] }; if cy[id] < cy0 { cy0 = cy[id] }; if cz[id] < cz0 { cz0 = cz[id] }
+                if cx[id] > cx1 { cx1 = cx[id] }; if cy[id] > cy1 { cy1 = cy[id] }; if cz[id] > cz1 { cz1 = cz[id] }
+                k = k + usize(1)
+            }
+            n_x0[slot] = x0; n_y0[slot] = y0; n_z0[slot] = z0
+            n_x1[slot] = x1; n_y1[slot] = y1; n_z1[slot] = z1
+            if cnt == usize(1) {
+                n_leaf[slot] = u8(1)
+                n_c1[slot] = uids[usize(idx[lo])]
+                continue
+            }
+
+            mut best_cost := INF_T
+            mut best_axis := usize(0)
+            mut best_split_val := ZERO_F32
+            mut found_split := false
+            mut ax := usize(0)
+            while ax < usize(3) {
+                mn := if ax == usize(0) { cx0 } else if ax == usize(1) { cy0 } else { cz0 }
+                mx := if ax == usize(0) { cx1 } else if ax == usize(1) { cy1 } else { cz1 }
+                span := mx - mn
+                if span > f32(1.0e-6) {
+                    mut b_cnt: [u32; 16] = [u32(0); 16]
+                    mut b_x0: [f32; 16] = [INF_T; 16]; mut b_y0: [f32; 16] = [INF_T; 16]; mut b_z0: [f32; 16] = [INF_T; 16]
+                    mut b_x1: [f32; 16] = [-INF_T; 16]; mut b_y1: [f32; 16] = [-INF_T; 16]; mut b_z1: [f32; 16] = [-INF_T; 16]
+                    scale := f32(16.0) / span
+                    k = lo
+                    while k < hi {
+                        id := usize(idx[k])
+                        cv := if ax == usize(0) { cx[id] } else if ax == usize(1) { cy[id] } else { cz[id] }
+                        mut bi := i32((cv - mn) * scale)
+                        if bi < i32(0) { bi = i32(0) }
+                        if bi > i32(15) { bi = i32(15) }
+                        bu := usize(bi)
+                        b_cnt[bu] = b_cnt[bu] + u32(1)
+                        if bx0[id] < b_x0[bu] { b_x0[bu] = bx0[id] }; if by0[id] < b_y0[bu] { b_y0[bu] = by0[id] }; if bz0[id] < b_z0[bu] { b_z0[bu] = bz0[id] }
+                        if bx1[id] > b_x1[bu] { b_x1[bu] = bx1[id] }; if by1[id] > b_y1[bu] { b_y1[bu] = by1[id] }; if bz1[id] > b_z1[bu] { b_z1[bu] = bz1[id] }
+                        k = k + usize(1)
+                    }
+                    mut l_area: [f32; 15] = [ZERO_F32; 15]
+                    mut l_cnt: [u32; 15] = [u32(0); 15]
+                    mut ax0 := INF_T; mut ay0 := INF_T; mut az0 := INF_T
+                    mut ax1 := -INF_T; mut ay1 := -INF_T; mut az1 := -INF_T
+                    mut lc := u32(0)
+                    mut b := usize(0)
+                    while b < usize(15) {
+                        if b_cnt[b] > u32(0) {
+                            lc = lc + b_cnt[b]
+                            if b_x0[b] < ax0 { ax0 = b_x0[b] }; if b_y0[b] < ay0 { ay0 = b_y0[b] }; if b_z0[b] < az0 { az0 = b_z0[b] }
+                            if b_x1[b] > ax1 { ax1 = b_x1[b] }; if b_y1[b] > ay1 { ay1 = b_y1[b] }; if b_z1[b] > az1 { az1 = b_z1[b] }
+                        }
+                        l_cnt[b] = lc
+                        if lc > u32(0) {
+                            dx := ax1 - ax0; dy := ay1 - ay0; dz := az1 - az0
+                            l_area[b] = dx * (dy + dz) + dy * dz
+                        }
+                        b = b + usize(1)
+                    }
+                    ax0 = INF_T; ay0 = INF_T; az0 = INF_T
+                    ax1 = -INF_T; ay1 = -INF_T; az1 = -INF_T
+                    mut rc := u32(0)
+                    mut rb := usize(15)
+                    while rb > usize(0) {
+                        if b_cnt[rb] > u32(0) {
+                            rc = rc + b_cnt[rb]
+                            if b_x0[rb] < ax0 { ax0 = b_x0[rb] }; if b_y0[rb] < ay0 { ay0 = b_y0[rb] }; if b_z0[rb] < az0 { az0 = b_z0[rb] }
+                            if b_x1[rb] > ax1 { ax1 = b_x1[rb] }; if b_y1[rb] > ay1 { ay1 = b_y1[rb] }; if b_z1[rb] > az1 { az1 = b_z1[rb] }
+                        }
+                        sb := rb - usize(1)
+                        if l_cnt[sb] > u32(0) && rc > u32(0) {
+                            dx := ax1 - ax0; dy := ay1 - ay0; dz := az1 - az0
+                            cost := l_area[sb] * f32(l_cnt[sb]) + (dx * (dy + dz) + dy * dz) * f32(rc)
+                            if cost < best_cost {
+                                best_cost = cost
+                                best_axis = ax
+                                best_split_val = mn + (f32(rb) / f32(16.0)) * span
+                                found_split = true
+                            }
+                        }
+                        rb = rb - usize(1)
+                    }
+                }
+                ax = ax + usize(1)
+            }
+
+            mut split := (lo + hi) / usize(2)
+            if found_split {
+                mut l := lo
+                mut r := hi
+                while l < r {
+                    id := usize(idx[l])
+                    cv := if best_axis == usize(0) { cx[id] } else if best_axis == usize(1) { cy[id] } else { cz[id] }
+                    if cv < best_split_val {
+                        l = l + usize(1)
+                    } else {
+                        r = r - usize(1)
+                        tmp := idx[l]
+                        idx[l] = idx[r]
+                        idx[r] = tmp
+                    }
+                }
+                if l > lo && l < hi { split = l }
+            }
+
+            c1 := usize(n_x0.len)
+            n_x0.push(ZERO_F32); n_y0.push(ZERO_F32); n_z0.push(ZERO_F32)
+            n_x1.push(ZERO_F32); n_y1.push(ZERO_F32); n_z1.push(ZERO_F32)
+            n_c1.push(u32(0)); n_c2.push(u32(0)); n_leaf.push(u8(0))
+            c2 := usize(n_x0.len)
+            n_x0.push(ZERO_F32); n_y0.push(ZERO_F32); n_z0.push(ZERO_F32)
+            n_x1.push(ZERO_F32); n_y1.push(ZERO_F32); n_z1.push(ZERO_F32)
+            n_c1.push(u32(0)); n_c2.push(u32(0)); n_leaf.push(u8(0))
+            n_c1[slot] = u32(c1)
+            n_c2[slot] = u32(c2)
+            s_lo.push(lo); s_hi.push(split); s_slot.push(c1)
+            s_lo.push(split); s_hi.push(hi); s_slot.push(c2)
+        }
+
+        mut q_cap := usize(self.static_qbvh.len)
+        if q_cap == usize(0) {
+            self.static_qbvh.push(Broadphase::empty_qbvh_node())
+            q_cap = usize(1)
+        }
+        mut q_count := usize(1)
+        self.static_qbvh_root = u32(0)
+
+        mut st_q: []u32 = []
+        mut st_b: []usize = []
+        st_q.push(u32(0))
+        st_b.push(usize(0))
+
+        while usize(st_q.len) > usize(0) {
+            qi := usize(st_q.pop())
+            bi := st_b.pop()
+
+            mut front: [usize; 4] = [usize(0); 4]
+            mut fc := usize(0)
+            if n_leaf[bi] != u8(0) {
+                front[0] = bi
+                fc = usize(1)
+            } else {
+                front[0] = usize(n_c1[bi])
+                front[1] = usize(n_c2[bi])
+                fc = usize(2)
+                while fc < usize(4) {
+                    mut best_k := usize(4)
+                    mut best_a := f32(-1.0)
+                    mut k := usize(0)
+                    while k < fc {
+                        fk := front[k]
+                        if n_leaf[fk] == u8(0) {
+                            dx := n_x1[fk] - n_x0[fk]
+                            dy := n_y1[fk] - n_y0[fk]
+                            dz := n_z1[fk] - n_z0[fk]
+                            a := dx * (dy + dz) + dy * dz
+                            if a > best_a {
+                                best_a = a
+                                best_k = k
+                            }
+                        }
+                        k = k + usize(1)
+                    }
+                    if best_k == usize(4) { break }
+                    sp_n := front[best_k]
+                    front[best_k] = usize(n_c1[sp_n])
+                    front[fc] = usize(n_c2[sp_n])
+                    fc = fc + usize(1)
+                }
+            }
+
+            mut out_c: [u32; 4] = [NODE_NULL; 4]
+            mut meta := u32(0)
+            mut k := usize(0)
+            while k < fc {
+                fk := front[k]
+                meta = meta.bit_or(u32(1).shl(u32(k)))
+                if n_leaf[fk] != u8(0) {
+                    out_c[k] = n_c1[fk]
+                    meta = meta.bit_or(u32(16).shl(u32(k)))
+                } else {
+                    if q_count >= q_cap {
+                        self.static_qbvh.push(Broadphase::empty_qbvh_node())
+                        q_cap = usize(self.static_qbvh.len)
+                    }
+                    q_child := u32(q_count)
+                    q_count = q_count + usize(1)
+                    out_c[k] = q_child
+                    st_q.push(q_child)
+                    st_b.push(fk)
+                }
+                k = k + usize(1)
+            }
+
+            unsafe {
+                qu := self.static_qbvh.as_ptr().cast<u32>().cast_mut().add(qi.shl(usize(5)))
+                qf := qu.cast<f32>()
+                k = usize(0)
+                while k < usize(4) {
+                    if k < fc {
+                        fk := front[k]
+                        qf.add(QBVH_MIN_X + k).write(n_x0[fk])
+                        qf.add(QBVH_MIN_Y + k).write(n_y0[fk])
+                        qf.add(QBVH_MIN_Z + k).write(n_z0[fk])
+                        qf.add(QBVH_MAX_X + k).write(n_x1[fk])
+                        qf.add(QBVH_MAX_Y + k).write(n_y1[fk])
+                        qf.add(QBVH_MAX_Z + k).write(n_z1[fk])
+                        qu.add(QBVH_CHILD + k).write(out_c[k])
+                    } else {
+                        qf.add(QBVH_MIN_X + k).write(ZERO_F32)
+                        qf.add(QBVH_MIN_Y + k).write(ZERO_F32)
+                        qf.add(QBVH_MIN_Z + k).write(ZERO_F32)
+                        qf.add(QBVH_MAX_X + k).write(ZERO_F32)
+                        qf.add(QBVH_MAX_Y + k).write(ZERO_F32)
+                        qf.add(QBVH_MAX_Z + k).write(ZERO_F32)
+                        qu.add(QBVH_CHILD + k).write(NODE_NULL)
+                    }
+                    k = k + usize(1)
+                }
+                qu.add(QBVH_META).write(meta)
+            }
+        }
+    }
+
+    pub fn optimize_static(&mut self) {
+        self.static_tree.optimize()
+        self.build_static_qbvh()
+    }
+
+    pub fn optimize_dynamic(&mut self) {
+        self.dynamic_tree.optimize()
+    }
+
+    pub fn pairs_len(&self) -> usize { self.pair_count }
+
+    pub fn pair_at(&self, i: usize) -> BroadphasePair { self.pairs[i] }
+
+    pub fn pairs_ptr(&self) -> *const BroadphasePair { self.pairs.as_ptr() }
+
+    @inline(always)
+    @thread_safe
+    pub fn static_root(&self) -> u32 { self.static_tree.root }
+
+    @inline(always)
+    @thread_safe
+    pub fn dynamic_root(&self) -> u32 { self.dynamic_tree.root }
+
+    @inline(always)
+    @thread_safe
+    pub fn static_nodes_ptr(&self) -> *const u32 {
+        self.static_tree.nodes.as_ptr().cast<u32>()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn dynamic_nodes_ptr(&self) -> *const u32 {
+        self.dynamic_tree.nodes.as_ptr().cast<u32>()
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn static_qbvh_root(&self) -> u32 { self.static_qbvh_root }
+
+    @inline(always)
+    @thread_safe
+    pub fn static_qbvh_ptr(&self) -> *const u32 {
+        self.static_qbvh.as_ptr().cast<u32>()
+    }
+
+    // Generates all unique canonical overlapping fat-AABB pairs:
+    // - Auto-runs one spatial-median rebuild after bulk inserts or heavy incremental churn.
+    // - Skips static-vs-static completely (separate static_tree).
+    // - Skips sleeping-vs-sleeping and sleeping-vs-static via META_ACTIVE pruning.
+    // - 32B nodes, zero struct copies, zero bounds checks in hot loop, zero per-step heap allocs.
+    // Fast zero-alloc 4-wide NEON SoA Sweep-and-Prune over dynamic leaves with persistent
+    // temporal-coherence ordering, automatic sweep-axis selection, exact sleeping skips,
+    // and NEON dynamic-vs-static checks (<=16 static leaves) or 128-deep static BVH query.
+    // Returns true if handled, false to fall back to Dual-Tree BVH.
+    fn compute_pairs_sap_soa4(&mut self) -> bool {
+        n_est := self.dynamic_tree.live_leaves
+        if n_est < SAP4_MIN_LEAVES || n_est > SAP4_MAX_LEAVES { return false }
+
+        if self.sap_dirty_topo {
+            self.sap_order = []
+            node_cnt := self.dynamic_tree.node_count
+            unsafe {
+                d_u := self.dynamic_tree.nodes.as_ptr().cast<u32>()
+                mut ni := usize(0)
+                while ni < node_cnt {
+                    if d_u.add(ni.shl(usize(3)) + W_META).read().bit_and(META_LEAF) != u32(0) {
+                        self.sap_order.push(u32(ni))
+                    }
+                    ni = ni + usize(1)
+                }
+            }
+            self.sap_dirty_topo = false
+            self.sap_inited = false
+        }
+
+        n := usize(self.sap_order.len)
+        if n < SAP4_MIN_LEAVES || n > SAP4_MAX_LEAVES { return false }
+
+        pad := n + usize(8)
+        while usize(self.sap_a0.len) < pad {
+            self.sap_a0.push(SAP4_SENTINEL)
+            self.sap_a1.push(-SAP4_SENTINEL)
+            self.sap_b0.push(ZERO_F32)
+            self.sap_b1.push(ZERO_F32)
+            self.sap_c0.push(ZERO_F32)
+            self.sap_c1.push(ZERO_F32)
+            self.sap_uid.push(u32(0))
+            self.sap_act.push(u8(0))
+        }
+
+        axis := self.sap_axis
+        off_a0 := if axis == usize(0) { F_MIN_X } else if axis == usize(1) { F_MIN_Y } else { F_MIN_Z }
+        off_a1 := off_a0 + usize(3)
+        off_b0 := if axis == usize(0) { F_MIN_Y } else { F_MIN_X }
+        off_b1 := off_b0 + usize(3)
+        off_c0 := if axis == usize(2) { F_MIN_Y } else { F_MIN_Z }
+        off_c1 := off_c0 + usize(3)
+
+        unsafe {
+            d_u := self.dynamic_tree.nodes.as_ptr().cast<u32>()
+            d_f := d_u.cast<f32>()
+            ord := self.sap_order.as_ptr().cast_mut()
+            a0_w := self.sap_a0.as_ptr().cast_mut()
+            a1_w := self.sap_a1.as_ptr().cast_mut()
+            b0_w := self.sap_b0.as_ptr().cast_mut()
+            b1_w := self.sap_b1.as_ptr().cast_mut()
+            c0_w := self.sap_c0.as_ptr().cast_mut()
+            c1_w := self.sap_c1.as_ptr().cast_mut()
+            uid_w := self.sap_uid.as_ptr().cast_mut()
+            act_w := self.sap_act.as_ptr().cast_mut()
+
+            // Pass 1: gather sweep-axis min key in previous sorted order.
+            mut i := usize(0)
+            while i < n {
+                ni := usize(ord.add(i).read())
+                v := d_f.add(ni.shl(usize(3)) + off_a0).read()
+                if v >= SAP4_LIMIT || v <= -SAP4_LIMIT { return false }
+                a0_w.add(i).write(v)
+                i = i + usize(1)
+            }
+
+            // Sort (sap_order, sap_a0): Ciura shell sort initially or on massive teleport churn,
+            // O(N) insertion sort when temporally coherent.
+            mut use_shell := !self.sap_inited
+            if !use_shell {
+                mut shifts := usize(0)
+                shift_limit := n.shl(usize(4))
+                i = usize(1)
+                while i < n {
+                    kv := a0_w.add(i).read()
+                    if a0_w.add(i - usize(1)).read() > kv {
+                        ko := ord.add(i).read()
+                        mut j := i
+                        while j > usize(0) {
+                            pv := a0_w.add(j - usize(1)).read()
+                            if pv <= kv { break }
+                            a0_w.add(j).write(pv)
+                            ord.add(j).write(ord.add(j - usize(1)).read())
+                            j = j - usize(1)
+                            shifts = shifts + usize(1)
+                        }
+                        a0_w.add(j).write(kv)
+                        ord.add(j).write(ko)
+                        if shifts > shift_limit {
+                            use_shell = true
+                            break
+                        }
+                    }
+                    i = i + usize(1)
+                }
+            }
+            if use_shell {
+                gaps: [usize; 9] = [
+                    usize(1750), usize(701), usize(301), usize(132),
+                    usize(57), usize(23), usize(10), usize(4), usize(1),
+                ]
+                mut gi := usize(0)
+                while gi < usize(9) {
+                    gap := gaps[gi]
+                    if gap < n {
+                        i = gap
+                        while i < n {
+                            kv := a0_w.add(i).read()
+                            ko := ord.add(i).read()
+                            mut j := i
+                            while j >= gap {
+                                pv := a0_w.add(j - gap).read()
+                                if pv <= kv { break }
+                                a0_w.add(j).write(pv)
+                                ord.add(j).write(ord.add(j - gap).read())
+                                j = j - gap
+                            }
+                            a0_w.add(j).write(kv)
+                            ord.add(j).write(ko)
+                            i = i + usize(1)
+                        }
+                    }
+                    gi = gi + usize(1)
+                }
+                self.sap_inited = true
+            }
+
+            // Pass 2: gather remaining SoA arrays in sorted order + track bounds & active count.
+            mut lo_b := SAP4_SENTINEL
+            mut hi_b := -SAP4_SENTINEL
+            mut lo_c := SAP4_SENTINEL
+            mut hi_c := -SAP4_SENTINEL
+            mut hi_a := -SAP4_SENTINEL
+            mut active_cnt := usize(0)
+            i = usize(0)
+            while i < n {
+                ni := usize(ord.add(i).read())
+                nu := d_u.add(ni.shl(usize(3)))
+                nf := nu.cast<f32>()
+                va1 := nf.add(off_a1).read()
+                vb0 := nf.add(off_b0).read()
+                vb1 := nf.add(off_b1).read()
+                vc0 := nf.add(off_c0).read()
+                vc1 := nf.add(off_c1).read()
+                if va1 >= SAP4_LIMIT { return false }
+                if va1 > hi_a { hi_a = va1 }
+                if vb0 < lo_b { lo_b = vb0 }
+                if vb1 > hi_b { hi_b = vb1 }
+                if vc0 < lo_c { lo_c = vc0 }
+                if vc1 > hi_c { hi_c = vc1 }
+                a1_w.add(i).write(va1)
+                b0_w.add(i).write(vb0)
+                b1_w.add(i).write(vb1)
+                c0_w.add(i).write(vc0)
+                c1_w.add(i).write(vc1)
+                uid_w.add(i).write(nu.add(W_C1_OR_USER).read())
+                is_act := nu.add(W_META).read().bit_and(META_ACTIVE) != u32(0)
+                if is_act {
+                    act_w.add(i).write(u8(1))
+                    active_cnt = active_cnt + usize(1)
+                } else {
+                    act_w.add(i).write(u8(0))
+                }
+                i = i + usize(1)
+            }
+            if active_cnt == usize(0) {
+                self.pair_count = usize(0)
+                return true
+            }
+            // Write 4 sentinel entries so 4-wide NEON sweep needs zero j < n checks.
+            mut sk := usize(0)
+            while sk < usize(4) {
+                a0_w.add(n + sk).write(SAP4_SENTINEL)
+                a1_w.add(n + sk).write(-SAP4_SENTINEL)
+                b0_w.add(n + sk).write(SAP4_SENTINEL)
+                b1_w.add(n + sk).write(-SAP4_SENTINEL)
+                c0_w.add(n + sk).write(SAP4_SENTINEL)
+                c1_w.add(n + sk).write(-SAP4_SENTINEL)
+                act_w.add(n + sk).write(u8(0))
+                sk = sk + usize(1)
+            }
+
+            // Switch sweep axis for next frame if another axis has >2x larger span.
+            sp_a := hi_a - a0_w.read()
+            sp_b := hi_b - lo_b
+            sp_c := hi_c - lo_c
+            if sp_b > sp_a * TWO_F32 && sp_b >= sp_c {
+                self.sap_axis = if axis == usize(0) { usize(1) } else { usize(0) }
+                self.sap_inited = false
+            } else if sp_c > sp_a * TWO_F32 {
+                self.sap_axis = if axis == usize(2) { usize(1) } else { usize(2) }
+                self.sap_inited = false
+            }
+
+            a0_r := self.sap_a0.as_ptr()
+            a1_r := self.sap_a1.as_ptr()
+            b0_r := self.sap_b0.as_ptr()
+            b1_r := self.sap_b1.as_ptr()
+            c0_r := self.sap_c0.as_ptr()
+            c1_r := self.sap_c1.as_ptr()
+            uid_r := self.sap_uid.as_ptr()
+            act_r := self.sap_act.as_ptr()
+            mut pair_cap := usize(self.pairs.len)
+            mut pair_u64 := self.pairs.as_ptr().cast<u64>().cast_mut()
+            mut pc := usize(0)
+            sign_mask := u32(0x8888)
+            all_active := active_cnt == n
+
+            // Phase 1: 4-wide NEON branchless sweep over dynamic bodies.
+            if all_active {
+                i = usize(0)
+                while i < n {
+                    aa1 := a1_r.add(i).read()
+                    mut j := i + usize(1)
+                    if a0_r.add(j).read() > aa1 {
+                        i = i + usize(1)
+                        continue
+                    }
+                    au := uid_r.add(i).read()
+                    au64 := u64(au)
+                    aa1_v := F32x4::splat(aa1)
+                    ab0_v := F32x4::splat(b0_r.add(i).read())
+                    ab1_v := F32x4::splat(b1_r.add(i).read())
+                    ac0_v := F32x4::splat(c0_r.add(i).read())
+                    ac1_v := F32x4::splat(c1_r.add(i).read())
+                    while true {
+                        ba0 := F32x4::load_unaligned(a0_r.add(j))
+                        bb0 := F32x4::load_unaligned(b0_r.add(j))
+                        bb1 := F32x4::load_unaligned(b1_r.add(j))
+                        bc0 := F32x4::load_unaligned(c0_r.add(j))
+                        bc1 := F32x4::load_unaligned(c1_r.add(j))
+                        sep := aa1_v.sub(ba0).to_v128()
+                            .bit_or(bb1.sub(ab0_v).to_v128())
+                            .bit_or(ab1_v.sub(bb0).to_v128())
+                            .bit_or(bc1.sub(ac0_v).to_v128())
+                            .bit_or(ac1_v.sub(bc0).to_v128())
+                        miss := U8x16::from_v128(sep).movemask().bit_and(sign_mask)
+                        if miss != sign_mask {
+                            if pc + usize(4) > pair_cap {
+                                mut grow := usize(0)
+                                while grow < usize(64) {
+                                    self.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+                                    grow = grow + usize(1)
+                                }
+                                pair_cap = usize(self.pairs.len)
+                                pair_u64 = self.pairs.as_ptr().cast<u64>().cast_mut()
+                            }
+                            if miss.bit_and(u32(0x0008)) == u32(0) {
+                                bu := uid_r.add(j).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            if miss.bit_and(u32(0x0080)) == u32(0) {
+                                bu := uid_r.add(j + usize(1)).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            if miss.bit_and(u32(0x0800)) == u32(0) {
+                                bu := uid_r.add(j + usize(2)).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            if miss.bit_and(u32(0x8000)) == u32(0) {
+                                bu := uid_r.add(j + usize(3)).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                        }
+                        j = j + usize(4)
+                        if a0_r.add(j).read() > aa1 { break }
+                    }
+                    i = i + usize(1)
+                }
+            } else {
+                i = usize(0)
+                while i < n {
+                    aa1 := a1_r.add(i).read()
+                    mut j := i + usize(1)
+                    if a0_r.add(j).read() > aa1 {
+                        i = i + usize(1)
+                        continue
+                    }
+                    au := uid_r.add(i).read()
+                    au64 := u64(au)
+                    a_act := act_r.add(i).read()
+                    aa1_v := F32x4::splat(aa1)
+                    ab0_v := F32x4::splat(b0_r.add(i).read())
+                    ab1_v := F32x4::splat(b1_r.add(i).read())
+                    ac0_v := F32x4::splat(c0_r.add(i).read())
+                    ac1_v := F32x4::splat(c1_r.add(i).read())
+                    while true {
+                        ba0 := F32x4::load_unaligned(a0_r.add(j))
+                        bb0 := F32x4::load_unaligned(b0_r.add(j))
+                        bb1 := F32x4::load_unaligned(b1_r.add(j))
+                        bc0 := F32x4::load_unaligned(c0_r.add(j))
+                        bc1 := F32x4::load_unaligned(c1_r.add(j))
+                        sep := aa1_v.sub(ba0).to_v128()
+                            .bit_or(bb1.sub(ab0_v).to_v128())
+                            .bit_or(ab1_v.sub(bb0).to_v128())
+                            .bit_or(bc1.sub(ac0_v).to_v128())
+                            .bit_or(ac1_v.sub(bc0).to_v128())
+                        miss := U8x16::from_v128(sep).movemask().bit_and(sign_mask)
+                        if miss != sign_mask {
+                            if pc + usize(4) > pair_cap {
+                                mut grow := usize(0)
+                                while grow < usize(64) {
+                                    self.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+                                    grow = grow + usize(1)
+                                }
+                                pair_cap = usize(self.pairs.len)
+                                pair_u64 = self.pairs.as_ptr().cast<u64>().cast_mut()
+                            }
+                            if miss.bit_and(u32(0x0008)) == u32(0) && a_act.bit_or(act_r.add(j).read()) != u8(0) {
+                                bu := uid_r.add(j).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            if miss.bit_and(u32(0x0080)) == u32(0) && a_act.bit_or(act_r.add(j + usize(1)).read()) != u8(0) {
+                                bu := uid_r.add(j + usize(1)).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            if miss.bit_and(u32(0x0800)) == u32(0) && a_act.bit_or(act_r.add(j + usize(2)).read()) != u8(0) {
+                                bu := uid_r.add(j + usize(2)).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            if miss.bit_and(u32(0x8000)) == u32(0) && a_act.bit_or(act_r.add(j + usize(3)).read()) != u8(0) {
+                                bu := uid_r.add(j + usize(3)).read()
+                                pair_u64.add(pc).write(if au <= bu { au64.bit_or(u64(bu).shl(u64(32))) } else { u64(bu).bit_or(au64.shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                        }
+                        j = j + usize(4)
+                        if a0_r.add(j).read() > aa1 { break }
+                    }
+                    i = i + usize(1)
+                }
+            }
+
+            // Phase 2: dynamic-vs-static (4-wide NEON early-exit scan for <= 16 static leaves).
+            s_leaves := self.static_tree.live_leaves
+            if s_leaves > usize(0) && s_leaves <= usize(16) {
+                s_u := self.static_tree.nodes.as_ptr().cast<u32>()
+                s_nc := self.static_tree.node_count
+                mut si := usize(0)
+                while si < s_nc {
+                    su := s_u.add(si.shl(usize(3)))
+                    if su.add(W_META).read().bit_and(META_LEAF) != u32(0) {
+                        sf := su.cast<f32>()
+                        sa0 := sf.add(off_a0).read()
+                        sa1 := sf.add(off_a1).read()
+                        sb0 := sf.add(off_b0).read()
+                        sb1 := sf.add(off_b1).read()
+                        sc0 := sf.add(off_c0).read()
+                        sc1 := sf.add(off_c1).read()
+                        s_uid := su.add(W_C1_OR_USER).read()
+                        s_u64 := u64(s_uid)
+                        sa0_v := F32x4::splat(sa0)
+                        sa1_v := F32x4::splat(sa1)
+                        sb0_v := F32x4::splat(sb0)
+                        sb1_v := F32x4::splat(sb1)
+                        sc0_v := F32x4::splat(sc0)
+                        sc1_v := F32x4::splat(sc1)
+                        mut j := usize(0)
+                        while j + usize(3) < n {
+                            if a0_r.add(j).read() > sa1 { break }
+                            da0 := F32x4::load_unaligned(a0_r.add(j))
+                            da1 := F32x4::load_unaligned(a1_r.add(j))
+                            db0 := F32x4::load_unaligned(b0_r.add(j))
+                            db1 := F32x4::load_unaligned(b1_r.add(j))
+                            dc0 := F32x4::load_unaligned(c0_r.add(j))
+                            dc1 := F32x4::load_unaligned(c1_r.add(j))
+                            sep := sa1_v.sub(da0).to_v128()
+                                .bit_or(da1.sub(sa0_v).to_v128())
+                                .bit_or(sb1_v.sub(db0).to_v128())
+                                .bit_or(db1.sub(sb0_v).to_v128())
+                                .bit_or(sc1_v.sub(dc0).to_v128())
+                                .bit_or(dc1.sub(sc0_v).to_v128())
+                            miss := U8x16::from_v128(sep).movemask().bit_and(sign_mask)
+                            if miss != sign_mask {
+                                if pc + usize(4) > pair_cap {
+                                    mut grow := usize(0)
+                                    while grow < usize(64) {
+                                        self.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+                                        grow = grow + usize(1)
+                                    }
+                                    pair_cap = usize(self.pairs.len)
+                                    pair_u64 = self.pairs.as_ptr().cast<u64>().cast_mut()
+                                }
+                                if miss.bit_and(u32(0x0008)) == u32(0) && (all_active || act_r.add(j).read() != u8(0)) {
+                                    du := uid_r.add(j).read()
+                                    pair_u64.add(pc).write(if du <= s_uid { u64(du).bit_or(s_u64.shl(u64(32))) } else { s_u64.bit_or(u64(du).shl(u64(32))) })
+                                    pc = pc + usize(1)
+                                }
+                                if miss.bit_and(u32(0x0080)) == u32(0) && (all_active || act_r.add(j + usize(1)).read() != u8(0)) {
+                                    du := uid_r.add(j + usize(1)).read()
+                                    pair_u64.add(pc).write(if du <= s_uid { u64(du).bit_or(s_u64.shl(u64(32))) } else { s_u64.bit_or(u64(du).shl(u64(32))) })
+                                    pc = pc + usize(1)
+                                }
+                                if miss.bit_and(u32(0x0800)) == u32(0) && (all_active || act_r.add(j + usize(2)).read() != u8(0)) {
+                                    du := uid_r.add(j + usize(2)).read()
+                                    pair_u64.add(pc).write(if du <= s_uid { u64(du).bit_or(s_u64.shl(u64(32))) } else { s_u64.bit_or(u64(du).shl(u64(32))) })
+                                    pc = pc + usize(1)
+                                }
+                                if miss.bit_and(u32(0x8000)) == u32(0) && (all_active || act_r.add(j + usize(3)).read() != u8(0)) {
+                                    du := uid_r.add(j + usize(3)).read()
+                                    pair_u64.add(pc).write(if du <= s_uid { u64(du).bit_or(s_u64.shl(u64(32))) } else { s_u64.bit_or(u64(du).shl(u64(32))) })
+                                    pc = pc + usize(1)
+                                }
+                            }
+                            j = j + usize(4)
+                        }
+                        while j < n {
+                            if a0_r.add(j).read() > sa1 { break }
+                            if a1_r.add(j).read() >= sa0 &&
+                                b0_r.add(j).read() <= sb1 && b1_r.add(j).read() >= sb0 &&
+                                c0_r.add(j).read() <= sc1 && c1_r.add(j).read() >= sc0 &&
+                                (all_active || act_r.add(j).read() != u8(0))
+                            {
+                                if pc >= pair_cap {
+                                    self.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+                                    pair_cap = usize(self.pairs.len)
+                                    pair_u64 = self.pairs.as_ptr().cast<u64>().cast_mut()
+                                }
+                                du := uid_r.add(j).read()
+                                pair_u64.add(pc).write(if du <= s_uid { u64(du).bit_or(s_u64.shl(u64(32))) } else { s_u64.bit_or(u64(du).shl(u64(32))) })
+                                pc = pc + usize(1)
+                            }
+                            j = j + usize(1)
+                        }
+                    }
+                    si = si + usize(1)
+                }
+            } else if s_leaves > usize(16) {
+                s_root := self.static_tree.root
+                s_u := self.static_tree.nodes.as_ptr().cast<u32>()
+                mut st: [u32; 128] = [u32(0); 128]
+                i = usize(0)
+                while i < n {
+                    if all_active || act_r.add(i).read() != u8(0) {
+                        ni := usize(ord.add(i).read())
+                        nf := d_f.add(ni.shl(usize(3)))
+                        ax0 := nf.add(F_MIN_X).read()
+                        ay0 := nf.add(F_MIN_Y).read()
+                        az0 := nf.add(F_MIN_Z).read()
+                        ax1 := nf.add(F_MAX_X).read()
+                        ay1 := nf.add(F_MAX_Y).read()
+                        az1 := nf.add(F_MAX_Z).read()
+                        a_uid := uid_r.add(i).read()
+                        a_u64 := u64(a_uid)
+                        st[0] = s_root
+                        mut sp := usize(1)
+                        while sp > usize(0) {
+                            sp = sp - usize(1)
+                            su := s_u.add(usize(st[sp]).shl(usize(3)))
+                            if node_overlap_fast(ax0, ay0, az0, ax1, ay1, az1, su.cast<f32>()) {
+                                sm := su.add(W_META).read()
+                                if sm.bit_and(META_LEAF) != u32(0) {
+                                    s_uid := su.add(W_C1_OR_USER).read()
+                                    if pc >= pair_cap {
+                                        self.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+                                        pair_cap = usize(self.pairs.len)
+                                        pair_u64 = self.pairs.as_ptr().cast<u64>().cast_mut()
+                                    }
+                                    pair_u64.add(pc).write(if a_uid <= s_uid { a_u64.bit_or(u64(s_uid).shl(u64(32))) } else { u64(s_uid).bit_or(a_u64.shl(u64(32))) })
+                                    pc = pc + usize(1)
+                                } else if sp + usize(2) <= usize(128) {
+                                    st[sp] = su.add(W_C1_OR_USER).read()
+                                    st[sp + usize(1)] = sm.bit_and(META_IDX_MASK)
+                                    sp = sp + usize(2)
+                                }
+                            }
+                        }
+                    }
+                    i = i + usize(1)
+                }
+            }
+
+            self.pair_count = pc
+        }
+        true
+    }
+
+    pub fn compute_pairs(&mut self) -> usize {
+        self.pair_count = usize(0)
+        if self.dynamic_tree.root == NODE_NULL { return usize(0) }
+
+        if self.dynamic_tree.needs_optimize {
+            self.dynamic_tree.optimize()
+        }
+
+        if self.compute_pairs_sap_soa4() {
+            return self.pair_count
+        }
+
+        if self.dynamic_tree.live_leaves >= AUTO_OPT_MIN_LEAVES &&
+            self.dynamic_tree.reinserts_since_opt >= self.dynamic_tree.live_leaves * usize(4)
+        {
+            self.dynamic_tree.optimize()
+        }
+
+        d_root := self.dynamic_tree.root
+        if usize(self.self_stack.len) < usize(512) {
+            while usize(self.self_stack.len) < usize(512) { self.self_stack.push(u32(0)) }
+        }
+        if usize(self.cross_stack_a.len) < usize(512) {
+            while usize(self.cross_stack_a.len) < usize(512) {
+                self.cross_stack_a.push(u32(0))
+                self.cross_stack_b.push(u32(0))
+            }
+        }
+
+        unsafe {
+            d_u := self.dynamic_tree.nodes.as_ptr().cast<u32>()
+            rm := d_u.add(usize(d_root).shl(usize(3)) + W_META).read()
+            if rm.bit_and(META_ACTIVE) == u32(0) {
+                return usize(0)
+            }
+
+            mut self_sp := usize(0)
+            mut cross_sp := usize(0)
+            mut self_cap := usize(self.self_stack.len)
+            mut cross_cap := usize(self.cross_stack_a.len)
+            mut self_ptr := self.self_stack.as_ptr().cast_mut()
+            mut ca_ptr := self.cross_stack_a.as_ptr().cast_mut()
+            mut cb_ptr := self.cross_stack_b.as_ptr().cast_mut()
+            mut pair_cap := usize(self.pairs.len)
+            mut pair_u := self.pairs.as_ptr().cast<u32>().cast_mut()
+            mut pc := usize(0)
+
+            // Phase 1: dynamic-vs-dynamic self-overlap (disjoint self_stack + cross_stack).
+            if rm.bit_and(META_LEAF) == u32(0) {
+                self_ptr.write(d_root)
+                self_sp = usize(1)
+
+                while self_sp > usize(0) {
+                    self_sp = self_sp - usize(1)
+                    n_u := d_u.add(usize(self_ptr.add(self_sp).read()).shl(usize(3)))
+                    c1 := n_u.add(W_C1_OR_USER).read()
+                    c2 := n_u.add(W_META).read().bit_and(META_IDX_MASK)
+                    u1 := d_u.add(usize(c1).shl(usize(3)))
+                    u2 := d_u.add(usize(c2).shl(usize(3)))
+                    m1 := u1.add(W_META).read()
+                    m2 := u2.add(W_META).read()
+
+                    if self_sp + usize(2) > self_cap {
+                        self.self_stack.push(u32(0))
+                        self.self_stack.push(u32(0))
+                        self_cap = usize(self.self_stack.len)
+                        self_ptr = self.self_stack.as_ptr().cast_mut()
+                    }
+                    if m1.bit_and(META_LEAF) == u32(0) && m1.bit_and(META_ACTIVE) != u32(0) {
+                        self_ptr.add(self_sp).write(c1)
+                        self_sp = self_sp + usize(1)
+                    }
+                    if m2.bit_and(META_LEAF) == u32(0) && m2.bit_and(META_ACTIVE) != u32(0) {
+                        self_ptr.add(self_sp).write(c2)
+                        self_sp = self_sp + usize(1)
+                    }
+                    if m1.bit_or(m2).bit_and(META_ACTIVE) != u32(0) &&
+                        node_overlap_pair_fast(u1.cast<f32>(), u2.cast<f32>())
+                    {
+                        if m1.bit_and(m2).bit_and(META_LEAF) != u32(0) {
+                            a_id := u1.add(W_C1_OR_USER).read()
+                            b_id := u2.add(W_C1_OR_USER).read()
+                            lo := if a_id <= b_id { a_id } else { b_id }
+                            hi := if a_id <= b_id { b_id } else { a_id }
+                            if pc >= pair_cap {
+                                self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                pair_cap = usize(self.pairs.len)
+                                pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                            } else {
+                                pair_u.add(pc.shl(usize(1))).write(lo)
+                                pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                            }
+                            pc = pc + usize(1)
+                        } else {
+                            if cross_sp >= cross_cap {
+                                self.cross_stack_a.push(c1)
+                                self.cross_stack_b.push(c2)
+                                cross_cap = usize(self.cross_stack_a.len)
+                                ca_ptr = self.cross_stack_a.as_ptr().cast_mut()
+                                cb_ptr = self.cross_stack_b.as_ptr().cast_mut()
+                            } else {
+                                ca_ptr.add(cross_sp).write(c1)
+                                cb_ptr.add(cross_sp).write(c2)
+                            }
+                            cross_sp = cross_sp + usize(1)
+                        }
+                    }
+                }
+
+                while cross_sp > usize(0) {
+                    cross_sp = cross_sp - usize(1)
+                    mut a := ca_ptr.add(cross_sp).read()
+                    mut b := cb_ptr.add(cross_sp).read()
+                    // Tail-continue directly on the first overlapping child pair to halve stack traffic.
+                    while true {
+                        ua := d_u.add(usize(a).shl(usize(3)))
+                        ub := d_u.add(usize(b).shl(usize(3)))
+                        ma := ua.add(W_META).read()
+                        mb := ub.add(W_META).read()
+                        a_leaf := ma.bit_and(META_LEAF) != u32(0)
+                        b_leaf := mb.bit_and(META_LEAF) != u32(0)
+
+                        split_a := if a_leaf {
+                            false
+                        } else if b_leaf {
+                            true
+                        } else {
+                            node_area_fp(ua.cast<f32>()) >= node_area_fp(ub.cast<f32>())
+                        }
+
+                        if cross_sp + usize(2) > cross_cap {
+                            self.cross_stack_a.push(u32(0))
+                            self.cross_stack_a.push(u32(0))
+                            self.cross_stack_b.push(u32(0))
+                            self.cross_stack_b.push(u32(0))
+                            cross_cap = usize(self.cross_stack_a.len)
+                            ca_ptr = self.cross_stack_a.as_ptr().cast_mut()
+                            cb_ptr = self.cross_stack_b.as_ptr().cast_mut()
+                        }
+
+                        mut has_next := false
+                        mut next_a := u32(0)
+                        mut next_b := u32(0)
+
+                        if split_a {
+                            fbp := ub.cast<f32>()
+                            bx0 := fbp.add(F_MIN_X).read()
+                            by0 := fbp.add(F_MIN_Y).read()
+                            bz0 := fbp.add(F_MIN_Z).read()
+                            bx1 := fbp.add(F_MAX_X).read()
+                            by1 := fbp.add(F_MAX_Y).read()
+                            bz1 := fbp.add(F_MAX_Z).read()
+                            b_active := mb.bit_and(META_ACTIVE) != u32(0)
+                            c1 := ua.add(W_C1_OR_USER).read()
+                            c2 := ma.bit_and(META_IDX_MASK)
+
+                            u1 := d_u.add(usize(c1).shl(usize(3)))
+                            m1 := u1.add(W_META).read()
+                            if (b_active || m1.bit_and(META_ACTIVE) != u32(0)) &&
+                                node_overlap_fast(bx0, by0, bz0, bx1, by1, bz1, u1.cast<f32>())
+                            {
+                                if b_leaf && m1.bit_and(META_LEAF) != u32(0) {
+                                    a_id := u1.add(W_C1_OR_USER).read()
+                                    b_id := ub.add(W_C1_OR_USER).read()
+                                    lo := if a_id <= b_id { a_id } else { b_id }
+                                    hi := if a_id <= b_id { b_id } else { a_id }
+                                    if pc >= pair_cap {
+                                        self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                        pair_cap = usize(self.pairs.len)
+                                        pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                    } else {
+                                        pair_u.add(pc.shl(usize(1))).write(lo)
+                                        pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                    }
+                                    pc = pc + usize(1)
+                                } else {
+                                    next_a = c1
+                                    next_b = b
+                                    has_next = true
+                                }
+                            }
+
+                            u2 := d_u.add(usize(c2).shl(usize(3)))
+                            m2 := u2.add(W_META).read()
+                            if (b_active || m2.bit_and(META_ACTIVE) != u32(0)) &&
+                                node_overlap_fast(bx0, by0, bz0, bx1, by1, bz1, u2.cast<f32>())
+                            {
+                                if b_leaf && m2.bit_and(META_LEAF) != u32(0) {
+                                    a_id := u2.add(W_C1_OR_USER).read()
+                                    b_id := ub.add(W_C1_OR_USER).read()
+                                    lo := if a_id <= b_id { a_id } else { b_id }
+                                    hi := if a_id <= b_id { b_id } else { a_id }
+                                    if pc >= pair_cap {
+                                        self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                        pair_cap = usize(self.pairs.len)
+                                        pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                    } else {
+                                        pair_u.add(pc.shl(usize(1))).write(lo)
+                                        pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                    }
+                                    pc = pc + usize(1)
+                                } else if has_next {
+                                    ca_ptr.add(cross_sp).write(c2)
+                                    cb_ptr.add(cross_sp).write(b)
+                                    cross_sp = cross_sp + usize(1)
+                                } else {
+                                    next_a = c2
+                                    next_b = b
+                                    has_next = true
+                                }
+                            }
+                        } else {
+                            fap := ua.cast<f32>()
+                            ax0 := fap.add(F_MIN_X).read()
+                            ay0 := fap.add(F_MIN_Y).read()
+                            az0 := fap.add(F_MIN_Z).read()
+                            ax1 := fap.add(F_MAX_X).read()
+                            ay1 := fap.add(F_MAX_Y).read()
+                            az1 := fap.add(F_MAX_Z).read()
+                            a_active := ma.bit_and(META_ACTIVE) != u32(0)
+                            c1 := ub.add(W_C1_OR_USER).read()
+                            c2 := mb.bit_and(META_IDX_MASK)
+
+                            u1 := d_u.add(usize(c1).shl(usize(3)))
+                            m1 := u1.add(W_META).read()
+                            if (a_active || m1.bit_and(META_ACTIVE) != u32(0)) &&
+                                node_overlap_fast(ax0, ay0, az0, ax1, ay1, az1, u1.cast<f32>())
+                            {
+                                if a_leaf && m1.bit_and(META_LEAF) != u32(0) {
+                                    a_id := ua.add(W_C1_OR_USER).read()
+                                    b_id := u1.add(W_C1_OR_USER).read()
+                                    lo := if a_id <= b_id { a_id } else { b_id }
+                                    hi := if a_id <= b_id { b_id } else { a_id }
+                                    if pc >= pair_cap {
+                                        self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                        pair_cap = usize(self.pairs.len)
+                                        pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                    } else {
+                                        pair_u.add(pc.shl(usize(1))).write(lo)
+                                        pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                    }
+                                    pc = pc + usize(1)
+                                } else {
+                                    next_a = a
+                                    next_b = c1
+                                    has_next = true
+                                }
+                            }
+
+                            u2 := d_u.add(usize(c2).shl(usize(3)))
+                            m2 := u2.add(W_META).read()
+                            if (a_active || m2.bit_and(META_ACTIVE) != u32(0)) &&
+                                node_overlap_fast(ax0, ay0, az0, ax1, ay1, az1, u2.cast<f32>())
+                            {
+                                if a_leaf && m2.bit_and(META_LEAF) != u32(0) {
+                                    a_id := ua.add(W_C1_OR_USER).read()
+                                    b_id := u2.add(W_C1_OR_USER).read()
+                                    lo := if a_id <= b_id { a_id } else { b_id }
+                                    hi := if a_id <= b_id { b_id } else { a_id }
+                                    if pc >= pair_cap {
+                                        self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                        pair_cap = usize(self.pairs.len)
+                                        pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                    } else {
+                                        pair_u.add(pc.shl(usize(1))).write(lo)
+                                        pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                    }
+                                    pc = pc + usize(1)
+                                } else if has_next {
+                                    ca_ptr.add(cross_sp).write(a)
+                                    cb_ptr.add(cross_sp).write(c2)
+                                    cross_sp = cross_sp + usize(1)
+                                } else {
+                                    next_a = a
+                                    next_b = c2
+                                    has_next = true
+                                }
+                            }
+                        }
+
+                        if !has_next { break }
+                        a = next_a
+                        b = next_b
+                    }
+                }
+            }
+
+            // Phase 2: dynamic-vs-static overlap (prunes sleeping dynamic subtrees).
+            s_root := self.static_tree.root
+            if s_root != NODE_NULL {
+                s_u := self.static_tree.nodes.as_ptr().cast<u32>()
+                ud0 := d_u.add(usize(d_root).shl(usize(3)))
+                us0 := s_u.add(usize(s_root).shl(usize(3)))
+                if node_overlap_pair_fast(ud0.cast<f32>(), us0.cast<f32>()) {
+                    md0 := ud0.add(W_META).read()
+                    ms0 := us0.add(W_META).read()
+                    if md0.bit_and(META_LEAF) != u32(0) && ms0.bit_and(META_LEAF) != u32(0) {
+                        a_id := ud0.add(W_C1_OR_USER).read()
+                        b_id := us0.add(W_C1_OR_USER).read()
+                        lo := if a_id <= b_id { a_id } else { b_id }
+                        hi := if a_id <= b_id { b_id } else { a_id }
+                        if pc >= pair_cap {
+                            self.pairs.push(BroadphasePair { a: lo, b: hi })
+                            pair_cap = usize(self.pairs.len)
+                            pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                        } else {
+                            pair_u.add(pc.shl(usize(1))).write(lo)
+                            pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                        }
+                        pc = pc + usize(1)
+                    } else {
+                        ca_ptr.write(d_root)
+                        cb_ptr.write(s_root)
+                        cross_sp = usize(1)
+                        while cross_sp > usize(0) {
+                            cross_sp = cross_sp - usize(1)
+                            di := ca_ptr.add(cross_sp).read()
+                            si := cb_ptr.add(cross_sp).read()
+                            ud := d_u.add(usize(di).shl(usize(3)))
+                            us := s_u.add(usize(si).shl(usize(3)))
+                            md := ud.add(W_META).read()
+                            ms := us.add(W_META).read()
+                            d_leaf := md.bit_and(META_LEAF) != u32(0)
+                            s_leaf := ms.bit_and(META_LEAF) != u32(0)
+
+                            split_d := if d_leaf {
+                                false
+                            } else if s_leaf {
+                                true
+                            } else {
+                                node_area_fp(ud.cast<f32>()) >= node_area_fp(us.cast<f32>())
+                            }
+
+                            if cross_sp + usize(2) > cross_cap {
+                                self.cross_stack_a.push(u32(0))
+                                self.cross_stack_a.push(u32(0))
+                                self.cross_stack_b.push(u32(0))
+                                self.cross_stack_b.push(u32(0))
+                                cross_cap = usize(self.cross_stack_a.len)
+                                ca_ptr = self.cross_stack_a.as_ptr().cast_mut()
+                                cb_ptr = self.cross_stack_b.as_ptr().cast_mut()
+                            }
+
+                            if split_d {
+                                fsp := us.cast<f32>()
+                                sx0 := fsp.add(F_MIN_X).read()
+                                sy0 := fsp.add(F_MIN_Y).read()
+                                sz0 := fsp.add(F_MIN_Z).read()
+                                sx1 := fsp.add(F_MAX_X).read()
+                                sy1 := fsp.add(F_MAX_Y).read()
+                                sz1 := fsp.add(F_MAX_Z).read()
+                                c1 := ud.add(W_C1_OR_USER).read()
+                                c2 := md.bit_and(META_IDX_MASK)
+
+                                u1 := d_u.add(usize(c1).shl(usize(3)))
+                                m1 := u1.add(W_META).read()
+                                if m1.bit_and(META_ACTIVE) != u32(0) &&
+                                    node_overlap_fast(sx0, sy0, sz0, sx1, sy1, sz1, u1.cast<f32>())
+                                {
+                                    if s_leaf && m1.bit_and(META_LEAF) != u32(0) {
+                                        a_id := u1.add(W_C1_OR_USER).read()
+                                        b_id := us.add(W_C1_OR_USER).read()
+                                        lo := if a_id <= b_id { a_id } else { b_id }
+                                        hi := if a_id <= b_id { b_id } else { a_id }
+                                        if pc >= pair_cap {
+                                            self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                            pair_cap = usize(self.pairs.len)
+                                            pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                        } else {
+                                            pair_u.add(pc.shl(usize(1))).write(lo)
+                                            pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                        }
+                                        pc = pc + usize(1)
+                                    } else {
+                                        ca_ptr.add(cross_sp).write(c1)
+                                        cb_ptr.add(cross_sp).write(si)
+                                        cross_sp = cross_sp + usize(1)
+                                    }
+                                }
+
+                                u2 := d_u.add(usize(c2).shl(usize(3)))
+                                m2 := u2.add(W_META).read()
+                                if m2.bit_and(META_ACTIVE) != u32(0) &&
+                                    node_overlap_fast(sx0, sy0, sz0, sx1, sy1, sz1, u2.cast<f32>())
+                                {
+                                    if s_leaf && m2.bit_and(META_LEAF) != u32(0) {
+                                        a_id := u2.add(W_C1_OR_USER).read()
+                                        b_id := us.add(W_C1_OR_USER).read()
+                                        lo := if a_id <= b_id { a_id } else { b_id }
+                                        hi := if a_id <= b_id { b_id } else { a_id }
+                                        if pc >= pair_cap {
+                                            self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                            pair_cap = usize(self.pairs.len)
+                                            pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                        } else {
+                                            pair_u.add(pc.shl(usize(1))).write(lo)
+                                            pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                        }
+                                        pc = pc + usize(1)
+                                    } else {
+                                        ca_ptr.add(cross_sp).write(c2)
+                                        cb_ptr.add(cross_sp).write(si)
+                                        cross_sp = cross_sp + usize(1)
+                                    }
+                                }
+                            } else {
+                                fdp := ud.cast<f32>()
+                                dx0 := fdp.add(F_MIN_X).read()
+                                dy0 := fdp.add(F_MIN_Y).read()
+                                dz0 := fdp.add(F_MIN_Z).read()
+                                dx1 := fdp.add(F_MAX_X).read()
+                                dy1 := fdp.add(F_MAX_Y).read()
+                                dz1 := fdp.add(F_MAX_Z).read()
+                                c1 := us.add(W_C1_OR_USER).read()
+                                c2 := ms.bit_and(META_IDX_MASK)
+
+                                u1 := s_u.add(usize(c1).shl(usize(3)))
+                                if node_overlap_fast(dx0, dy0, dz0, dx1, dy1, dz1, u1.cast<f32>()) {
+                                    if d_leaf && u1.add(W_META).read().bit_and(META_LEAF) != u32(0) {
+                                        a_id := ud.add(W_C1_OR_USER).read()
+                                        b_id := u1.add(W_C1_OR_USER).read()
+                                        lo := if a_id <= b_id { a_id } else { b_id }
+                                        hi := if a_id <= b_id { b_id } else { a_id }
+                                        if pc >= pair_cap {
+                                            self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                            pair_cap = usize(self.pairs.len)
+                                            pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                        } else {
+                                            pair_u.add(pc.shl(usize(1))).write(lo)
+                                            pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                        }
+                                        pc = pc + usize(1)
+                                    } else {
+                                        ca_ptr.add(cross_sp).write(di)
+                                        cb_ptr.add(cross_sp).write(c1)
+                                        cross_sp = cross_sp + usize(1)
+                                    }
+                                }
+
+                                u2 := s_u.add(usize(c2).shl(usize(3)))
+                                if node_overlap_fast(dx0, dy0, dz0, dx1, dy1, dz1, u2.cast<f32>()) {
+                                    if d_leaf && u2.add(W_META).read().bit_and(META_LEAF) != u32(0) {
+                                        a_id := ud.add(W_C1_OR_USER).read()
+                                        b_id := u2.add(W_C1_OR_USER).read()
+                                        lo := if a_id <= b_id { a_id } else { b_id }
+                                        hi := if a_id <= b_id { b_id } else { a_id }
+                                        if pc >= pair_cap {
+                                            self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                            pair_cap = usize(self.pairs.len)
+                                            pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                                        } else {
+                                            pair_u.add(pc.shl(usize(1))).write(lo)
+                                            pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                                        }
+                                        pc = pc + usize(1)
+                                    } else {
+                                        ca_ptr.add(cross_sp).write(di)
+                                        cb_ptr.add(cross_sp).write(c2)
+                                        cross_sp = cross_sp + usize(1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.pair_count = pc
+        }
+        self.pair_count
+    }
+
+    pub fn compute_pairs_into(&mut self, out_pairs: &mut []BroadphasePair) -> usize {
+        total := self.compute_pairs()
+        cap := usize(out_pairs.len)
+        n := if total <= cap { total } else { cap }
+        mut i := usize(0)
+        while i < n {
+            out_pairs[i] = self.pairs[i]
+            i = i + usize(1)
+        }
+        n
+    }
+
+    // ---- Queries (all &self, explicit fixed-size stack, tight leaf tests) ----
+
+    fn query_tree_aabb(
+        tree: &BvhTree,
+        proxies_f: *const f32,
+        lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32,
+        out: &mut []u32,
+        out_count: &mut usize,
+    ) {
+        if tree.root == NODE_NULL { return }
+        cap := usize(out.len)
+        if * out_count >= cap { return }
+        mut stack: [u32; 256] = [u32(0); 256]
+        stack[0] = tree.root
+        mut sp := usize(1)
+        unsafe {
+            base_u := tree.nodes.as_ptr().cast<u32>()
+            while sp > usize(0) {
+                sp = sp - usize(1)
+                nu := base_u.add(usize(stack[sp]).shl(usize(3)))
+                if !node_overlap_fast(lx, ly, lz, hx, hy, hz, nu.cast<f32>()) {
+                    continue
+                }
+                meta := nu.add(W_META).read()
+                if meta.bit_and(META_LEAF) != u32(0) {
+                    pf := proxies_f.add(usize(meta.bit_and(META_IDX_MASK)) * PROXY_WORDS)
+                    if aabb_overlap_raw(
+                        pf.read(), pf.add(usize(1)).read(), pf.add(usize(2)).read(),
+                        pf.add(usize(3)).read(), pf.add(usize(4)).read(), pf.add(usize(5)).read(),
+                        lx, ly, lz, hx, hy, hz,
+                    ) {
+                        out[* out_count] = nu.add(W_C1_OR_USER).read()
+                        * out_count = * out_count + usize(1)
+                        if * out_count >= cap { return }
+                    }
+                } else if sp + usize(2) <= QUERY_STACK_CAP {
+                    stack[sp] = nu.add(W_C1_OR_USER).read()
+                    stack[sp + usize(1)] = meta.bit_and(META_IDX_MASK)
+                    sp = sp + usize(2)
+                }
+            }
+        }
+    }
+
+    pub fn query_aabb(&self, aabb: &Aabb, out: &mut []u32) -> usize {
+        if usize(out.len) == usize(0) { return usize(0) }
+        (lx, ly, lz, hx, hy, hz) := sanitize_bounds(aabb)
+        mut count := usize(0)
+        pf := self.proxies.as_ptr().cast<f32>()
+        Broadphase::query_tree_aabb(&self.static_tree, pf, lx, ly, lz, hx, hy, hz, out, &mut count)
+        Broadphase::query_tree_aabb(&self.dynamic_tree, pf, lx, ly, lz, hx, hy, hz, out, &mut count)
+        count
+    }
+
+    fn query_tree_sphere(
+        tree: &BvhTree,
+        proxies_f: *const f32,
+        cx: f32, cy: f32, cz: f32, r2: f32,
+        out: &mut []u32,
+        out_count: &mut usize,
+    ) {
+        if tree.root == NODE_NULL { return }
+        cap := usize(out.len)
+        if * out_count >= cap { return }
+        mut stack: [u32; 256] = [u32(0); 256]
+        stack[0] = tree.root
+        mut sp := usize(1)
+        unsafe {
+            base_u := tree.nodes.as_ptr().cast<u32>()
+            while sp > usize(0) {
+                sp = sp - usize(1)
+                nu := base_u.add(usize(stack[sp]).shl(usize(3)))
+                nf := nu.cast<f32>()
+                if !sphere_overlaps_aabb_raw(
+                    cx, cy, cz, r2,
+                    nf.add(F_MIN_X).read(), nf.add(F_MIN_Y).read(), nf.add(F_MIN_Z).read(),
+                    nf.add(F_MAX_X).read(), nf.add(F_MAX_Y).read(), nf.add(F_MAX_Z).read(),
+                ) {
+                    continue
+                }
+                meta := nu.add(W_META).read()
+                if meta.bit_and(META_LEAF) != u32(0) {
+                    pf := proxies_f.add(usize(meta.bit_and(META_IDX_MASK)) * PROXY_WORDS)
+                    if sphere_overlaps_aabb_raw(
+                        cx, cy, cz, r2,
+                        pf.read(), pf.add(usize(1)).read(), pf.add(usize(2)).read(),
+                        pf.add(usize(3)).read(), pf.add(usize(4)).read(), pf.add(usize(5)).read(),
+                    ) {
+                        out[* out_count] = nu.add(W_C1_OR_USER).read()
+                        * out_count = * out_count + usize(1)
+                        if * out_count >= cap { return }
+                    }
+                } else if sp + usize(2) <= QUERY_STACK_CAP {
+                    stack[sp] = nu.add(W_C1_OR_USER).read()
+                    stack[sp + usize(1)] = meta.bit_and(META_IDX_MASK)
+                    sp = sp + usize(2)
+                }
+            }
+        }
+    }
+
+    pub fn overlap_sphere_candidates(&self, center: Vec3, radius: f32, out: &mut []u32) -> usize {
+        if usize(out.len) == usize(0) || !is_finite_f32(radius) || radius < ZERO_F32 {
+            return usize(0)
+        }
+        cx := sanitize_f32(center.x)
+        cy := sanitize_f32(center.y)
+        cz := sanitize_f32(center.z)
+        r2 := radius * radius
+        mut count := usize(0)
+        pf := self.proxies.as_ptr().cast<f32>()
+        Broadphase::query_tree_sphere(&self.static_tree, pf, cx, cy, cz, r2, out, &mut count)
+        Broadphase::query_tree_sphere(&self.dynamic_tree, pf, cx, cy, cz, r2, out, &mut count)
+        count
+    }
+
+    fn query_tree_ray(
+        tree: &BvhTree,
+        proxies_f: *const f32,
+        ox: f32, oy: f32, oz: f32,
+        idx: f32, idy: f32, idz: f32,
+        par_x: bool, par_y: bool, par_z: bool,
+        cur_max_t: &mut f32,
+        out: &mut []u32,
+        hit_ts_fixed: &mut [f32; 256],
+        hit_ts_heap: &mut []f32,
+        use_fixed: bool,
+        out_count: &mut usize,
+        worst_idx: &mut usize,
+        cap: usize,
+    ) {
+        if tree.root == NODE_NULL { return }
+        mut stack_node: [u32; 256] = [u32(0); 256]
+        mut stack_t: [f32; 256] = [ZERO_F32; 256]
+        unsafe {
+            base_u := tree.nodes.as_ptr().cast<u32>()
+            r0f := base_u.add(usize(tree.root).shl(usize(3))).cast<f32>()
+            (hit0, t0) := ray_aabb_slab(
+                ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                * cur_max_t,
+                r0f.add(F_MIN_X).read(), r0f.add(F_MIN_Y).read(), r0f.add(F_MIN_Z).read(),
+                r0f.add(F_MAX_X).read(), r0f.add(F_MAX_Y).read(), r0f.add(F_MAX_Z).read(),
+            )
+            if !hit0 { return }
+            stack_node[0] = tree.root
+            stack_t[0] = t0
+            mut sp := usize(1)
+
+            while sp > usize(0) {
+                sp = sp - usize(1)
+                if stack_t[sp] > * cur_max_t { continue }
+                nu := base_u.add(usize(stack_node[sp]).shl(usize(3)))
+                meta := nu.add(W_META).read()
+                if meta.bit_and(META_LEAF) != u32(0) {
+                    pf := proxies_f.add(usize(meta.bit_and(META_IDX_MASK)) * PROXY_WORDS)
+                    (lh, lt) := ray_aabb_slab(
+                        ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                        * cur_max_t,
+                        pf.read(), pf.add(usize(1)).read(), pf.add(usize(2)).read(),
+                        pf.add(usize(3)).read(), pf.add(usize(4)).read(), pf.add(usize(5)).read(),
+                    )
+                    if lh {
+                        uid := nu.add(W_C1_OR_USER).read()
+                        if * out_count < cap {
+                            slot := * out_count
+                            out[slot] = uid
+                            if use_fixed {
+                                hit_ts_fixed[slot] = lt
+                            } else {
+                                hit_ts_heap[slot] = lt
+                            }
+                            * out_count = slot + usize(1)
+                            if * out_count == cap {
+                                mut wi := usize(0)
+                                mut wt := if use_fixed { hit_ts_fixed[0] } else { hit_ts_heap[0] }
+                                mut k := usize(1)
+                                while k < cap {
+                                    tk := if use_fixed { hit_ts_fixed[k] } else { hit_ts_heap[k] }
+                                    if tk > wt {
+                                        wt = tk
+                                        wi = k
+                                    }
+                                    k = k + usize(1)
+                                }
+                                * worst_idx = wi
+                                * cur_max_t = wt
+                            }
+                        } else if lt < * cur_max_t {
+                            wi := * worst_idx
+                            out[wi] = uid
+                            if use_fixed {
+                                hit_ts_fixed[wi] = lt
+                            } else {
+                                hit_ts_heap[wi] = lt
+                            }
+                            mut nw := usize(0)
+                            mut wt := if use_fixed { hit_ts_fixed[0] } else { hit_ts_heap[0] }
+                            mut k := usize(1)
+                            while k < cap {
+                                tk := if use_fixed { hit_ts_fixed[k] } else { hit_ts_heap[k] }
+                                if tk > wt {
+                                    wt = tk
+                                    nw = k
+                                }
+                                k = k + usize(1)
+                            }
+                            * worst_idx = nw
+                            * cur_max_t = wt
+                        }
+                    }
+                } else {
+                    c1 := nu.add(W_C1_OR_USER).read()
+                    c2 := meta.bit_and(META_IDX_MASK)
+                    f1 := base_u.add(usize(c1).shl(usize(3))).cast<f32>()
+                    f2 := base_u.add(usize(c2).shl(usize(3))).cast<f32>()
+                    (h1, t1) := ray_aabb_slab(
+                        ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                        * cur_max_t,
+                        f1.add(F_MIN_X).read(), f1.add(F_MIN_Y).read(), f1.add(F_MIN_Z).read(),
+                        f1.add(F_MAX_X).read(), f1.add(F_MAX_Y).read(), f1.add(F_MAX_Z).read(),
+                    )
+                    (h2, t2) := ray_aabb_slab(
+                        ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                        * cur_max_t,
+                        f2.add(F_MIN_X).read(), f2.add(F_MIN_Y).read(), f2.add(F_MIN_Z).read(),
+                        f2.add(F_MAX_X).read(), f2.add(F_MAX_Y).read(), f2.add(F_MAX_Z).read(),
+                    )
+                    if h1 && h2 {
+                        if sp + usize(2) <= QUERY_STACK_CAP {
+                            if t1 <= t2 {
+                                stack_node[sp] = c2
+                                stack_t[sp] = t2
+                                stack_node[sp + usize(1)] = c1
+                                stack_t[sp + usize(1)] = t1
+                            } else {
+                                stack_node[sp] = c1
+                                stack_t[sp] = t1
+                                stack_node[sp + usize(1)] = c2
+                                stack_t[sp + usize(1)] = t2
+                            }
+                            sp = sp + usize(2)
+                        }
+                    } else if h1 && sp + usize(1) <= QUERY_STACK_CAP {
+                        stack_node[sp] = c1
+                        stack_t[sp] = t1
+                        sp = sp + usize(1)
+                    } else if h2 && sp + usize(1) <= QUERY_STACK_CAP {
+                        stack_node[sp] = c2
+                        stack_t[sp] = t2
+                        sp = sp + usize(1)
+                    }
+                }
+            }
+        }
+    }
+
+    // Initializes an existing RayIter in-place (zero 512B stack clear, zero sret copy).
+    pub fn ray_init_into(&self, it: &mut RayIter, origin: Vec3, dir: Vec3, max_t: f32) {
+        ox := origin.x + ZERO_F32
+        oy := origin.y + ZERO_F32
+        oz := origin.z + ZERO_F32
+        dx := dir.x + ZERO_F32
+        dy := dir.y + ZERO_F32
+        dz := dir.z + ZERO_F32
+        par_x := dx.abs() <= EPS_RAY_DIR
+        par_y := dy.abs() <= EPS_RAY_DIR
+        par_z := dz.abs() <= EPS_RAY_DIR
+        mut par_mask := u32(0)
+        if par_x { par_mask = par_mask.bit_or(u32(1)) }
+        if par_y { par_mask = par_mask.bit_or(u32(2)) }
+        if par_z { par_mask = par_mask.bit_or(u32(4)) }
+        idx := if par_x { INF_T } else { f32(1.0) / dx }
+        idy := if par_y { INF_T } else { f32(1.0) / dy }
+        idz := if par_z { INF_T } else { f32(1.0) / dz }
+
+        it.ox = ox
+        it.oy = oy
+        it.oz = oz
+        it.idx = idx
+        it.idy = idy
+        it.idz = idz
+        it.par_mask = par_mask
+        it.phase = u32(2)
+        it.sp = usize(0)
+
+        if !is_finite_f32(max_t) || max_t < ZERO_F32 ||
+            !is_finite_f32(ox) || !is_finite_f32(oy) || !is_finite_f32(oz) ||
+            !is_finite_f32(dx) || !is_finite_f32(dy) || !is_finite_f32(dz)
+        {
+            return
+        }
+
+        s_root := self.static_tree.root
+        if s_root != NODE_NULL {
+            unsafe {
+                rf := self.static_tree.nodes.as_ptr().cast<f32>().add(usize(s_root).shl(usize(3)))
+                lx := rf.add(F_MIN_X).read(); ly := rf.add(F_MIN_Y).read(); lz := rf.add(F_MIN_Z).read()
+                hx := rf.add(F_MAX_X).read(); hy := rf.add(F_MAX_Y).read(); hz := rf.add(F_MAX_Z).read()
+                if par_mask == u32(0) {
+                    tx0 := (lx - ox) * idx; tx1 := (hx - ox) * idx
+                    ty0 := (ly - oy) * idy; ty1 := (hy - oy) * idy
+                    tz0 := (lz - oz) * idz; tz1 := (hz - oz) * idz
+                    txn := if tx0 <= tx1 { tx0 } else { tx1 }; txx := if tx0 >= tx1 { tx0 } else { tx1 }
+                    tyn := if ty0 <= ty1 { ty0 } else { ty1 }; tyx := if ty0 >= ty1 { ty0 } else { ty1 }
+                    tzn := if tz0 <= tz1 { tz0 } else { tz1 }; tzx := if tz0 >= tz1 { tz0 } else { tz1 }
+                    mut tmin := if txn >= tyn { txn } else { tyn }
+                    if tzn > tmin { tmin = tzn }
+                    if ZERO_F32 > tmin { tmin = ZERO_F32 }
+                    mut tmax := if txx <= tyx { txx } else { tyx }
+                    if tzx < tmax { tmax = tzx }
+                    if max_t < tmax { tmax = max_t }
+                    if tmin <= tmax {
+                        it.phase = u32(0)
+                        it.stack_node[0] = s_root
+                        it.stack_t[0] = tmin
+                        it.sp = usize(1)
+                        return
+                    }
+                } else {
+                    (h, t) := ray_aabb_slab(ox, oy, oz, idx, idy, idz, par_x, par_y, par_z, max_t, lx, ly, lz, hx, hy, hz)
+                    if h {
+                        it.phase = u32(0)
+                        it.stack_node[0] = s_root
+                        it.stack_t[0] = t
+                        it.sp = usize(1)
+                        return
+                    }
+                }
+            }
+        }
+
+        d_root := self.dynamic_tree.root
+        if d_root != NODE_NULL {
+            unsafe {
+                rf := self.dynamic_tree.nodes.as_ptr().cast<f32>().add(usize(d_root).shl(usize(3)))
+                lx := rf.add(F_MIN_X).read(); ly := rf.add(F_MIN_Y).read(); lz := rf.add(F_MIN_Z).read()
+                hx := rf.add(F_MAX_X).read(); hy := rf.add(F_MAX_Y).read(); hz := rf.add(F_MAX_Z).read()
+                if par_mask == u32(0) {
+                    tx0 := (lx - ox) * idx; tx1 := (hx - ox) * idx
+                    ty0 := (ly - oy) * idy; ty1 := (hy - oy) * idy
+                    tz0 := (lz - oz) * idz; tz1 := (hz - oz) * idz
+                    txn := if tx0 <= tx1 { tx0 } else { tx1 }; txx := if tx0 >= tx1 { tx0 } else { tx1 }
+                    tyn := if ty0 <= ty1 { ty0 } else { ty1 }; tyx := if ty0 >= ty1 { ty0 } else { ty1 }
+                    tzn := if tz0 <= tz1 { tz0 } else { tz1 }; tzx := if tz0 >= tz1 { tz0 } else { tz1 }
+                    mut tmin := if txn >= tyn { txn } else { tyn }
+                    if tzn > tmin { tmin = tzn }
+                    if ZERO_F32 > tmin { tmin = ZERO_F32 }
+                    mut tmax := if txx <= tyx { txx } else { tyx }
+                    if tzx < tmax { tmax = tzx }
+                    if max_t < tmax { tmax = max_t }
+                    if tmin <= tmax {
+                        it.phase = u32(1)
+                        it.stack_node[0] = d_root
+                        it.stack_t[0] = tmin
+                        it.sp = usize(1)
+                    }
+                } else {
+                    (h, t) := ray_aabb_slab(ox, oy, oz, idx, idy, idz, par_x, par_y, par_z, max_t, lx, ly, lz, hx, hy, hz)
+                    if h {
+                        it.phase = u32(1)
+                        it.stack_node[0] = d_root
+                        it.stack_t[0] = t
+                        it.sp = usize(1)
+                    }
+                }
+            }
+        }
+    }
+
+    // Creates a zero-alloc closest-hit ray traversal iterator (static tree first, then dynamic).
+    pub fn ray_iter(&self, origin: Vec3, dir: Vec3, max_t: f32) -> RayIter {
+        mut it := RayIter::empty()
+        self.ray_init_into(&mut it, origin, dir, max_t)
+        it
+    }
+
+    pub fn raycast_candidates(&self, origin: Vec3, dir: Vec3, max_t: f32, out: &mut []u32) -> usize {
+        cap := usize(out.len)
+        if cap == usize(0) || !is_finite_f32(max_t) || max_t < ZERO_F32 {
+            return usize(0)
+        }
+        ox := sanitize_f32(origin.x)
+        oy := sanitize_f32(origin.y)
+        oz := sanitize_f32(origin.z)
+        dx := sanitize_f32(dir.x)
+        dy := sanitize_f32(dir.y)
+        dz := sanitize_f32(dir.z)
+        par_x := dx.abs() <= EPS_RAY_DIR
+        par_y := dy.abs() <= EPS_RAY_DIR
+        par_z := dz.abs() <= EPS_RAY_DIR
+        idx := if par_x { INF_T } else { f32(1.0) / dx }
+        idy := if par_y { INF_T } else { f32(1.0) / dy }
+        idz := if par_z { INF_T } else { f32(1.0) / dz }
+        mut cur_max_t := max_t
+        mut count := usize(0)
+        mut worst_idx := usize(0)
+        pf := self.proxies.as_ptr().cast<f32>()
+
+        if cap <= RAY_STACK_HIT_CAP {
+            mut ts_stack: [f32; 256] = [ZERO_F32; 256]
+            mut ts_empty: []f32 = []
+            Broadphase::query_tree_ray(
+                &self.static_tree, pf, ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                &mut cur_max_t, out, &mut ts_stack, &mut ts_empty, true, &mut count, &mut worst_idx, cap,
+            )
+            Broadphase::query_tree_ray(
+                &self.dynamic_tree, pf, ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                &mut cur_max_t, out, &mut ts_stack, &mut ts_empty, true, &mut count, &mut worst_idx, cap,
+            )
+            if count > usize(1) {
+                sort_hits_shell_256(out, &mut ts_stack, count)
+            }
+            return count
+        }
+
+        mut ts_dummy: [f32; 256] = [ZERO_F32; 256]
+        mut ts_heap: []f32 = []
+        mut k := usize(0)
+        while k < cap {
+            ts_heap.push(ZERO_F32)
+            k = k + usize(1)
+        }
+        Broadphase::query_tree_ray(
+            &self.static_tree, pf, ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+            &mut cur_max_t, out, &mut ts_dummy, &mut ts_heap, false, &mut count, &mut worst_idx, cap,
+        )
+        Broadphase::query_tree_ray(
+            &self.dynamic_tree, pf, ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+            &mut cur_max_t, out, &mut ts_dummy, &mut ts_heap, false, &mut count, &mut worst_idx, cap,
+        )
+        if count > usize(1) {
+            sort_hits_shell(out, &mut ts_heap, count)
+        }
+        count
+    }
+}
+
+// ---- RayIter Closest-Hit BVH Traversal ----
+
+impl RayIter {
+    pub fn empty() -> RayIter {
+        RayIter {
+            ox: ZERO_F32, oy: ZERO_F32, oz: ZERO_F32,
+            idx: ZERO_F32, idy: ZERO_F32, idz: ZERO_F32,
+            par_mask: u32(0), phase: u32(2), sp: usize(0),
+            stack_node: [u32(0); 128],
+            stack_t: [ZERO_F32; 128],
+        }
+    }
+
+    // Advances traversal returning (true, user_id, aabb_t_enter) for the next candidate leaf
+    // with aabb_t_enter <= max_t, or (false, 0, 0.0) when done.
+    // Pass the caller's latest tightened shape-hit distance as `max_t` on every call.
+    // Hot slab math is manually inlined (zero bl calls per BVH node!).
+    pub fn next_hit(&mut self, bp: &Broadphase, max_t: f32) -> (bool, u32, f32) {
+        ox := self.ox
+        oy := self.oy
+        oz := self.oz
+        idx := self.idx
+        idy := self.idy
+        idz := self.idz
+        par_mask := self.par_mask
+        mut phase := self.phase
+        mut sp := self.sp
+
+        if par_mask == u32(0) {
+            // Sign-ordered slab offsets eliminate all 6 min/max axis swaps and zero F32x4::get spills!
+            nx_off := if idx >= ZERO_F32 { F_MIN_X } else { F_MAX_X }
+            fx_off := usize(3) - nx_off
+            ny_off := if idy >= ZERO_F32 { F_MIN_Y } else { F_MAX_Y }
+            fy_off := usize(5) - ny_off
+            nz_off := if idz >= ZERO_F32 { F_MIN_Z } else { F_MAX_Z }
+            fz_off := usize(7) - nz_off
+            while phase < u32(2) {
+                base_u := if phase == u32(0) {
+                    bp.static_tree.nodes.as_ptr().cast<u32>()
+                } else {
+                    bp.dynamic_tree.nodes.as_ptr().cast<u32>()
+                }
+                unsafe {
+                    while sp > usize(0) {
+                        sp = sp - usize(1)
+                        mut nt := self.stack_t[sp]
+                        if nt > max_t { continue }
+                        mut cur := self.stack_node[sp]
+                        while true {
+                            nu := base_u.add(usize(cur).shl(usize(3)))
+                            meta := nu.add(W_META).read()
+                            if meta.bit_and(META_LEAF) != u32(0) {
+                                self.phase = phase
+                                self.sp = sp
+                                return (true, nu.add(W_C1_OR_USER).read(), nt)
+                            }
+                            c1 := nu.add(W_C1_OR_USER).read()
+                            c2 := meta.bit_and(META_IDX_MASK)
+
+                            f1 := base_u.add(usize(c1).shl(usize(3))).cast<f32>()
+                            mut t1 := (f1.add(nx_off).read() - ox) * idx
+                            if t1 < ZERO_F32 { t1 = ZERO_F32 }
+                            mut t1x := (f1.add(fx_off).read() - ox) * idx
+                            if t1x > max_t { t1x = max_t }
+                            ay0 := (f1.add(ny_off).read() - oy) * idy
+                            if ay0 > t1 { t1 = ay0 }
+                            ay1 := (f1.add(fy_off).read() - oy) * idy
+                            if ay1 < t1x { t1x = ay1 }
+                            az0 := (f1.add(nz_off).read() - oz) * idz
+                            if az0 > t1 { t1 = az0 }
+                            az1 := (f1.add(fz_off).read() - oz) * idz
+                            if az1 < t1x { t1x = az1 }
+                            h1 := t1 <= t1x
+
+                            f2 := base_u.add(usize(c2).shl(usize(3))).cast<f32>()
+                            mut t2 := (f2.add(nx_off).read() - ox) * idx
+                            if t2 < ZERO_F32 { t2 = ZERO_F32 }
+                            mut t2x := (f2.add(fx_off).read() - ox) * idx
+                            if t2x > max_t { t2x = max_t }
+                            by0 := (f2.add(ny_off).read() - oy) * idy
+                            if by0 > t2 { t2 = by0 }
+                            by1 := (f2.add(fy_off).read() - oy) * idy
+                            if by1 < t2x { t2x = by1 }
+                            bz0 := (f2.add(nz_off).read() - oz) * idz
+                            if bz0 > t2 { t2 = bz0 }
+                            bz1 := (f2.add(fz_off).read() - oz) * idz
+                            if bz1 < t2x { t2x = bz1 }
+                            h2 := t2 <= t2x
+
+                            if h1 && h2 {
+                                if t1 <= t2 {
+                                    if sp < RAY_STACK_CAP {
+                                        self.stack_node[sp] = c2
+                                        self.stack_t[sp] = t2
+                                        sp = sp + usize(1)
+                                    }
+                                    cur = c1
+                                    nt = t1
+                                } else {
+                                    if sp < RAY_STACK_CAP {
+                                        self.stack_node[sp] = c1
+                                        self.stack_t[sp] = t1
+                                        sp = sp + usize(1)
+                                    }
+                                    cur = c2
+                                    nt = t2
+                                }
+                            } else if h1 {
+                                cur = c1
+                                nt = t1
+                            } else if h2 {
+                                cur = c2
+                                nt = t2
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+
+                if phase == u32(0) {
+                    d_root := bp.dynamic_tree.root
+                    if d_root != NODE_NULL {
+                        unsafe {
+                            rf := bp.dynamic_tree.nodes.as_ptr().cast<f32>().add(usize(d_root).shl(usize(3)))
+                            tx0 := (rf.add(F_MIN_X).read() - ox) * idx
+                            tx1 := (rf.add(F_MAX_X).read() - ox) * idx
+                            ty0 := (rf.add(F_MIN_Y).read() - oy) * idy
+                            ty1 := (rf.add(F_MAX_Y).read() - oy) * idy
+                            tz0 := (rf.add(F_MIN_Z).read() - oz) * idz
+                            tz1 := (rf.add(F_MAX_Z).read() - oz) * idz
+                            txn := if tx0 <= tx1 { tx0 } else { tx1 }; txx := if tx0 >= tx1 { tx0 } else { tx1 }
+                            tyn := if ty0 <= ty1 { ty0 } else { ty1 }; tyx := if ty0 >= ty1 { ty0 } else { ty1 }
+                            tzn := if tz0 <= tz1 { tz0 } else { tz1 }; tzx := if tz0 >= tz1 { tz0 } else { tz1 }
+                            mut tmin := if txn >= tyn { txn } else { tyn }
+                            if tzn > tmin { tmin = tzn }
+                            if ZERO_F32 > tmin { tmin = ZERO_F32 }
+                            mut tmax := if txx <= tyx { txx } else { tyx }
+                            if tzx < tmax { tmax = tzx }
+                            if max_t < tmax { tmax = max_t }
+                            if tmin <= tmax {
+                                phase = u32(1)
+                                self.stack_node[0] = d_root
+                                self.stack_t[0] = tmin
+                                sp = usize(1)
+                                continue
+                            }
+                        }
+                    }
+                }
+                phase = u32(2)
+            }
+            self.phase = phase
+            self.sp = sp
+            return (false, u32(0), ZERO_F32)
+        }
+
+        par_x := par_mask.bit_and(u32(1)) != u32(0)
+        par_y := par_mask.bit_and(u32(2)) != u32(0)
+        par_z := par_mask.bit_and(u32(4)) != u32(0)
+
+        while phase < u32(2) {
+            base_u := if phase == u32(0) {
+                bp.static_tree.nodes.as_ptr().cast<u32>()
+            } else {
+                bp.dynamic_tree.nodes.as_ptr().cast<u32>()
+            }
+            unsafe {
+                while sp > usize(0) {
+                    sp = sp - usize(1)
+                    nt := self.stack_t[sp]
+                    if nt > max_t { continue }
+                    nu := base_u.add(usize(self.stack_node[sp]).shl(usize(3)))
+                    meta := nu.add(W_META).read()
+                    if meta.bit_and(META_LEAF) != u32(0) {
+                        self.phase = phase
+                        self.sp = sp
+                        return (true, nu.add(W_C1_OR_USER).read(), nt)
+                    }
+                    c1 := nu.add(W_C1_OR_USER).read()
+                    c2 := meta.bit_and(META_IDX_MASK)
+                    f1 := base_u.add(usize(c1).shl(usize(3))).cast<f32>()
+                    f2 := base_u.add(usize(c2).shl(usize(3))).cast<f32>()
+                    (h1, t1) := ray_aabb_slab(
+                        ox, oy, oz, idx, idy, idz, par_x, par_y, par_z, max_t,
+                        f1.add(F_MIN_X).read(), f1.add(F_MIN_Y).read(), f1.add(F_MIN_Z).read(),
+                        f1.add(F_MAX_X).read(), f1.add(F_MAX_Y).read(), f1.add(F_MAX_Z).read(),
+                    )
+                    (h2, t2) := ray_aabb_slab(
+                        ox, oy, oz, idx, idy, idz, par_x, par_y, par_z, max_t,
+                        f2.add(F_MIN_X).read(), f2.add(F_MIN_Y).read(), f2.add(F_MIN_Z).read(),
+                        f2.add(F_MAX_X).read(), f2.add(F_MAX_Y).read(), f2.add(F_MAX_Z).read(),
+                    )
+                    if h1 && h2 {
+                        if sp + usize(2) <= RAY_STACK_CAP {
+                            if t1 <= t2 {
+                                self.stack_node[sp] = c2
+                                self.stack_t[sp] = t2
+                                self.stack_node[sp + usize(1)] = c1
+                                self.stack_t[sp + usize(1)] = t1
+                            } else {
+                                self.stack_node[sp] = c1
+                                self.stack_t[sp] = t1
+                                self.stack_node[sp + usize(1)] = c2
+                                self.stack_t[sp + usize(1)] = t2
+                            }
+                            sp = sp + usize(2)
+                        }
+                    } else if h1 && sp + usize(1) <= RAY_STACK_CAP {
+                        self.stack_node[sp] = c1
+                        self.stack_t[sp] = t1
+                        sp = sp + usize(1)
+                    } else if h2 && sp + usize(1) <= RAY_STACK_CAP {
+                        self.stack_node[sp] = c2
+                        self.stack_t[sp] = t2
+                        sp = sp + usize(1)
+                    }
+                }
+            }
+
+            if phase == u32(0) {
+                d_root := bp.dynamic_tree.root
+                if d_root != NODE_NULL {
+                    unsafe {
+                        rf := bp.dynamic_tree.nodes.as_ptr().cast<f32>().add(usize(d_root).shl(usize(3)))
+                        (h, t) := ray_aabb_slab(
+                            ox, oy, oz, idx, idy, idz, par_x, par_y, par_z, max_t,
+                            rf.add(F_MIN_X).read(), rf.add(F_MIN_Y).read(), rf.add(F_MIN_Z).read(),
+                            rf.add(F_MAX_X).read(), rf.add(F_MAX_Y).read(), rf.add(F_MAX_Z).read(),
+                        )
+                        if h {
+                            phase = u32(1)
+                            self.stack_node[0] = d_root
+                            self.stack_t[0] = t
+                            sp = usize(1)
+                            continue
+                        }
+                    }
+                }
+            }
+            phase = u32(2)
+        }
+        self.phase = phase
+        self.sp = sp
+        (false, u32(0), ZERO_F32)
+    }
+}
+
+// ---- Optional 1-Axis Sweep-and-Prune Broadphase (SapBroadphase, 32B compact entries) ----
+
+@repr(C)
+struct SapEntry {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    min_z: f32,
+    max_z: f32,
+    user_id: u32,
+    meta: u32,
+}
+
+pub struct SapBroadphase {
+    entries: []SapEntry,
+    proxy_to_slot: []u32,
+    free_proxies: []u32,
+    margin: f32,
+    pairs: []BroadphasePair,
+    pair_count: usize,
+    dirty: bool,
+    initialized: bool,
+}
+
+impl SapBroadphase {
+    pub fn new(margin: f32) -> SapBroadphase {
+        SapBroadphase::with_capacity(margin, usize(0))
+    }
+
+    pub fn with_capacity(margin: f32, capacity: usize) -> SapBroadphase {
+        safe_m := if is_finite_f32(margin) && margin >= ZERO_F32 { margin } else { ZERO_F32 }
+        mut sap := SapBroadphase {
+            entries: [],
+            proxy_to_slot: [],
+            free_proxies: [],
+            margin: safe_m,
+            pairs: [],
+            pair_count: usize(0),
+            dirty: false,
+            initialized: false,
+        }
+        if capacity > usize(0) {
+            pair_cap := capacity * usize(4)
+            while usize(sap.pairs.len) < pair_cap {
+                sap.pairs.push(BroadphasePair { a: u32(0), b: u32(0) })
+            }
+        }
+        sap
+    }
+
+    pub fn proxy_count(&self) -> usize { usize(self.entries.len) }
+
+    pub fn pairs_len(&self) -> usize { self.pair_count }
+
+    pub fn pair_at(&self, i: usize) -> BroadphasePair { self.pairs[i] }
+
+    pub fn insert(&mut self, user_id: u32, aabb: Aabb, is_static: bool) -> u32 {
+        (lx, ly, lz, hx, hy, hz) := sanitize_bounds(&aabb)
+        m := if is_static { ZERO_F32 } else { self.margin }
+        slot := u32(self.entries.len)
+        proxy_id := if usize(self.free_proxies.len) > usize(0) {
+            pid := self.free_proxies.pop()
+            self.proxy_to_slot[usize(pid)] = slot
+            pid
+        } else {
+            pid := u32(self.proxy_to_slot.len)
+            self.proxy_to_slot.push(slot)
+            pid
+        }
+        meta := proxy_id.bit_or(if is_static { SAP_META_STATIC } else { SAP_META_ACTIVE })
+        self.entries.push(SapEntry {
+            min_x: (lx - m) + ZERO_F32, max_x: (hx + m) + ZERO_F32,
+            min_y: (ly - m) + ZERO_F32, max_y: (hy + m) + ZERO_F32,
+            min_z: (lz - m) + ZERO_F32, max_z: (hz + m) + ZERO_F32,
+            user_id: user_id,
+            meta: meta,
+        })
+        self.dirty = true
+        proxy_id
+    }
+
+    pub fn update(&mut self, proxy_id: u32, aabb: Aabb, displacement: Vec3) -> bool {
+        pi := usize(proxy_id)
+        if pi >= usize(self.proxy_to_slot.len) { return false }
+        slot_u := self.proxy_to_slot[pi]
+        if slot_u == NODE_NULL { return false }
+        (lx, ly, lz, hx, hy, hz) := sanitize_bounds(&aabb)
+        unsafe {
+            ef := self.entries.as_ptr().cast<f32>().cast_mut().add(usize(slot_u) * SAP_WORDS)
+            eu := ef.cast<u32>()
+            meta := eu.add(usize(7)).read()
+            if meta.bit_and(SAP_META_STATIC) != u32(0) {
+                if ef.read() == lx && ef.add(usize(1)).read() == hx &&
+                    ef.add(usize(2)).read() == ly && ef.add(usize(3)).read() == hy &&
+                    ef.add(usize(4)).read() == lz && ef.add(usize(5)).read() == hz
+                {
+                    return false
+                }
+                ef.write(lx)
+                ef.add(usize(1)).write(hx)
+                ef.add(usize(2)).write(ly)
+                ef.add(usize(3)).write(hy)
+                ef.add(usize(4)).write(lz)
+                ef.add(usize(5)).write(hz)
+                self.dirty = true
+                return true
+            }
+            if ef.read() <= lx && ef.add(usize(1)).read() >= hx &&
+                ef.add(usize(2)).read() <= ly && ef.add(usize(3)).read() >= hy &&
+                ef.add(usize(4)).read() <= lz && ef.add(usize(5)).read() >= hz
+            {
+                return false
+            }
+            m := self.margin
+            mut fx0 := lx - m
+            mut fx1 := hx + m
+            mut fy0 := ly - m
+            mut fy1 := hy + m
+            mut fz0 := lz - m
+            mut fz1 := hz + m
+            dx := sanitize_f32(displacement.x) * DISP_MULT
+            dy := sanitize_f32(displacement.y) * DISP_MULT
+            dz := sanitize_f32(displacement.z) * DISP_MULT
+            if dx < ZERO_F32 { fx0 = fx0 + dx } else { fx1 = fx1 + dx }
+            if dy < ZERO_F32 { fy0 = fy0 + dy } else { fy1 = fy1 + dy }
+            if dz < ZERO_F32 { fz0 = fz0 + dz } else { fz1 = fz1 + dz }
+            ef.write(fx0 + ZERO_F32)
+            ef.add(usize(1)).write(fx1 + ZERO_F32)
+            ef.add(usize(2)).write(fy0 + ZERO_F32)
+            ef.add(usize(3)).write(fy1 + ZERO_F32)
+            ef.add(usize(4)).write(fz0 + ZERO_F32)
+            ef.add(usize(5)).write(fz1 + ZERO_F32)
+            self.dirty = true
+            true
+        }
+    }
+
+    pub fn remove(&mut self, proxy_id: u32) {
+        pi := usize(proxy_id)
+        if pi >= usize(self.proxy_to_slot.len) { return }
+        slot_u := self.proxy_to_slot[pi]
+        if slot_u == NODE_NULL { return }
+        si := usize(slot_u)
+        last := usize(self.entries.len) - usize(1)
+        if si != last {
+            moved := self.entries[last]
+            self.entries[si] = moved
+            self.proxy_to_slot[usize(moved.meta.bit_and(SAP_META_PROXY_MASK))] = slot_u
+        }
+        _ := self.entries.pop()
+        self.proxy_to_slot[pi] = NODE_NULL
+        self.free_proxies.push(proxy_id)
+        self.dirty = true
+    }
+
+    pub fn set_active(&mut self, proxy_id: u32, active: bool) {
+        pi := usize(proxy_id)
+        if pi >= usize(self.proxy_to_slot.len) { return }
+        slot_u := self.proxy_to_slot[pi]
+        if slot_u == NODE_NULL { return }
+        si := usize(slot_u)
+        m := self.entries[si].meta
+        if m.bit_and(SAP_META_STATIC) != u32(0) { return }
+        if active {
+            self.entries[si].meta = m.bit_or(SAP_META_ACTIVE)
+        } else {
+            self.entries[si].meta = m.bit_and(SAP_META_ACTIVE.bit_not())
+        }
+    }
+
+    fn sort_entries(&mut self) {
+        n := usize(self.entries.len)
+        if n <= usize(1) {
+            self.dirty = false
+            self.initialized = true
+            return
+        }
+        unsafe {
+            ep := self.entries.as_ptr().cast<f32>().cast_mut()
+            if !self.initialized && n > usize(32) {
+                gaps: [usize; 9] = [
+                    usize(1750), usize(701), usize(301), usize(132),
+                    usize(57), usize(23), usize(10), usize(4), usize(1),
+                ]
+                mut gi := usize(0)
+                while gi < usize(9) {
+                    gap := gaps[gi]
+                    if gap < n {
+                        mut i := gap
+                        while i < n {
+                            key := self.entries[i]
+                            kmin := key.min_x
+                            mut j := i
+                            while j >= gap && ep.add((j - gap) * SAP_WORDS).read() > kmin {
+                                self.entries[j] = self.entries[j - gap]
+                                j = j - gap
+                            }
+                            self.entries[j] = key
+                            i = i + usize(1)
+                        }
+                    }
+                    gi = gi + usize(1)
+                }
+            } else {
+                mut i := usize(1)
+                while i < n {
+                    kmin := ep.add(i * SAP_WORDS).read()
+                    if ep.add((i - usize(1)) * SAP_WORDS).read() > kmin {
+                        key := self.entries[i]
+                        mut j := i
+                        while j > usize(0) && ep.add((j - usize(1)) * SAP_WORDS).read() > kmin {
+                            self.entries[j] = self.entries[j - usize(1)]
+                            j = j - usize(1)
+                        }
+                        self.entries[j] = key
+                    }
+                    i = i + usize(1)
+                }
+            }
+            p2s := self.proxy_to_slot.as_ptr().cast_mut()
+            eu := ep.cast<u32>()
+            mut i := usize(0)
+            while i < n {
+                pid := eu.add(i * SAP_WORDS + usize(7)).read().bit_and(SAP_META_PROXY_MASK)
+                p2s.add(usize(pid)).write(u32(i))
+                i = i + usize(1)
+            }
+        }
+        self.dirty = false
+        self.initialized = true
+    }
+
+    pub fn compute_pairs(&mut self) -> usize {
+        if self.dirty {
+            self.sort_entries()
+        }
+        self.pair_count = usize(0)
+        n := usize(self.entries.len)
+        unsafe {
+            base_f := self.entries.as_ptr().cast<f32>()
+            mut pair_cap := usize(self.pairs.len)
+            mut pair_u := self.pairs.as_ptr().cast<u32>().cast_mut()
+            mut pc := usize(0)
+            mut i := usize(0)
+            while i < n {
+                af := base_f.add(i * SAP_WORDS)
+                ax1 := af.add(usize(1)).read()
+                ay0 := af.add(usize(2)).read()
+                ay1 := af.add(usize(3)).read()
+                az0 := af.add(usize(4)).read()
+                az1 := af.add(usize(5)).read()
+                au := af.cast<u32>()
+                am := au.add(usize(7)).read()
+                a_uid := au.add(usize(6)).read()
+
+                mut bf := af.add(SAP_WORDS)
+                mut j := i + usize(1)
+                while j < n {
+                    if bf.read() > ax1 { break }
+                    if ay0 <= bf.add(usize(3)).read() && ay1 >= bf.add(usize(2)).read() &&
+                        az0 <= bf.add(usize(5)).read() && az1 >= bf.add(usize(4)).read()
+                    {
+                        bu := bf.cast<u32>()
+                        bm := bu.add(usize(7)).read()
+                        if am.bit_and(bm).bit_and(SAP_META_STATIC) == u32(0) &&
+                            am.bit_or(bm).bit_and(SAP_META_ACTIVE) != u32(0)
+                        {
+                            b_uid := bu.add(usize(6)).read()
+                            lo := if a_uid <= b_uid { a_uid } else { b_uid }
+                            hi := if a_uid <= b_uid { b_uid } else { a_uid }
+                            if pc >= pair_cap {
+                                self.pairs.push(BroadphasePair { a: lo, b: hi })
+                                pair_cap = usize(self.pairs.len)
+                                pair_u = self.pairs.as_ptr().cast<u32>().cast_mut()
+                            } else {
+                                pair_u.add(pc.shl(usize(1))).write(lo)
+                                pair_u.add(pc.shl(usize(1)) + usize(1)).write(hi)
+                            }
+                            pc = pc + usize(1)
+                        }
+                    }
+                    bf = bf.add(SAP_WORDS)
+                    j = j + usize(1)
+                }
+                i = i + usize(1)
+            }
+            self.pair_count = pc
+        }
+        self.pair_count
+    }
+
+    pub fn query_aabb(&self, aabb: &Aabb, out: &mut []u32) -> usize {
+        cap := usize(out.len)
+        if cap == usize(0) { return usize(0) }
+        (lx, ly, lz, hx, hy, hz) := sanitize_bounds(aabb)
+        n := usize(self.entries.len)
+        mut count := usize(0)
+        mut i := usize(0)
+        while i < n {
+            e := self.entries[i]
+            if !self.dirty && e.min_x > hx { break }
+            if aabb_overlap_raw(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z, lx, ly, lz, hx, hy, hz) {
+                out[count] = e.user_id
+                count = count + usize(1)
+                if count >= cap { return count }
+            }
+            i = i + usize(1)
+        }
+        count
+    }
+
+    pub fn overlap_sphere_candidates(&self, center: Vec3, radius: f32, out: &mut []u32) -> usize {
+        cap := usize(out.len)
+        if cap == usize(0) || !is_finite_f32(radius) || radius < ZERO_F32 { return usize(0) }
+        cx := sanitize_f32(center.x)
+        cy := sanitize_f32(center.y)
+        cz := sanitize_f32(center.z)
+        r2 := radius * radius
+        hx := cx + radius
+        n := usize(self.entries.len)
+        mut count := usize(0)
+        mut i := usize(0)
+        while i < n {
+            e := self.entries[i]
+            if !self.dirty && e.min_x > hx { break }
+            if sphere_overlaps_aabb_raw(cx, cy, cz, r2, e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z) {
+                out[count] = e.user_id
+                count = count + usize(1)
+                if count >= cap { return count }
+            }
+            i = i + usize(1)
+        }
+        count
+    }
+
+    pub fn raycast_candidates(&self, origin: Vec3, dir: Vec3, max_t: f32, out: &mut []u32) -> usize {
+        cap := usize(out.len)
+        if cap == usize(0) || !is_finite_f32(max_t) || max_t < ZERO_F32 { return usize(0) }
+        ox := sanitize_f32(origin.x)
+        oy := sanitize_f32(origin.y)
+        oz := sanitize_f32(origin.z)
+        dx := sanitize_f32(dir.x)
+        dy := sanitize_f32(dir.y)
+        dz := sanitize_f32(dir.z)
+        par_x := dx.abs() <= EPS_RAY_DIR
+        par_y := dy.abs() <= EPS_RAY_DIR
+        par_z := dz.abs() <= EPS_RAY_DIR
+        idx := if par_x { INF_T } else { f32(1.0) / dx }
+        idy := if par_y { INF_T } else { f32(1.0) / dy }
+        idz := if par_z { INF_T } else { f32(1.0) / dz }
+        mut ts: []f32 = []
+        mut k := usize(0)
+        while k < cap {
+            ts.push(ZERO_F32)
+            k = k + usize(1)
+        }
+        mut count := usize(0)
+        mut worst_idx := usize(0)
+        mut cur_max_t := max_t
+        n := usize(self.entries.len)
+        mut i := usize(0)
+        while i < n {
+            e := self.entries[i]
+            (hit, t) := ray_aabb_slab(
+                ox, oy, oz, idx, idy, idz, par_x, par_y, par_z,
+                cur_max_t,
+                e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z,
+            )
+            if hit {
+                if count < cap {
+                    out[count] = e.user_id
+                    ts[count] = t
+                    count = count + usize(1)
+                    if count == cap {
+                        mut wi := usize(0)
+                        mut wt := ts[0]
+                        mut m := usize(1)
+                        while m < cap {
+                            tm := ts[m]
+                            if tm > wt {
+                                wt = tm
+                                wi = m
+                            }
+                            m = m + usize(1)
+                        }
+                        worst_idx = wi
+                        cur_max_t = wt
+                    }
+                } else if t < cur_max_t {
+                    out[worst_idx] = e.user_id
+                    ts[worst_idx] = t
+                    mut nw := usize(0)
+                    mut wt := ts[0]
+                    mut m := usize(1)
+                    while m < cap {
+                        tm := ts[m]
+                        if tm > wt {
+                            wt = tm
+                            nw = m
+                        }
+                        m = m + usize(1)
+                    }
+                    worst_idx = nw
+                    cur_max_t = wt
+                }
+            }
+            i = i + usize(1)
+        }
+        if count > usize(1) {
+            sort_hits_shell(out, &mut ts, count)
+        }
+        count
+    }
+}

@@ -1,0 +1,676 @@
+capability unsafe
+
+import prick.quat.Quat
+import prick.vec.Vec3
+import ..src.narrowphase.{
+    collide_box_box,
+    collide_box_plane,
+    collide_capsule_box,
+    collide_capsule_capsule,
+    collide_capsule_plane,
+    collide_shapes,
+    collide_sphere_box,
+    collide_sphere_capsule,
+    collide_sphere_plane,
+    collide_sphere_sphere,
+}
+import ..src.types.{
+    ContactManifold,
+    MANIFOLD_FLAG_SPECULATIVE,
+    Shape,
+    Transform,
+    is_finite_f32,
+    is_finite_vec3,
+}
+
+fn assert_manifold_valid(
+    m: &ContactManifold,
+    xf_a: &Transform,
+    xf_b: &Transform,
+    spec_dist: f32,
+    eps: f32,
+) {
+    assert(m.count >= u32(1) && m.count <= u32(4))
+    assert(is_finite_vec3(m.normal))
+    assert((m.normal.length() - f32(1.0)).abs() < f32(1.0e-4))
+    assert(is_finite_vec3(m.tangent1))
+    assert(is_finite_vec3(m.tangent2))
+    assert(m.tangent1.dot(m.normal).abs() < f32(1.0e-4))
+    assert(m.tangent2.dot(m.normal).abs() < f32(1.0e-4))
+    assert(m.tangent1.dot(m.tangent2).abs() < f32(1.0e-4))
+
+    n := usize(m.count)
+    for i in 0..n {
+        p := m.points[i]
+        assert(is_finite_vec3(p.world_a))
+        assert(is_finite_vec3(p.world_b))
+        assert(is_finite_vec3(p.local_a))
+        assert(is_finite_vec3(p.local_b))
+        assert(is_finite_vec3(p.normal))
+        assert(is_finite_f32(p.penetration))
+        assert(p.penetration >= -spec_dist - eps)
+        assert(p.normal.approx_eq(m.normal, f32(1.0e-4)))
+
+        // Check normal-penetration contract: dot(world_a - world_b, normal) ~= penetration.
+        proj := p.world_a.sub(p.world_b).dot(m.normal)
+        assert((proj - p.penetration).abs() < eps)
+
+        // Check local <-> world transform consistency.
+        wa_rt := xf_a.transform_point(p.local_a)
+        wb_rt := xf_b.transform_point(p.local_b)
+        assert(wa_rt.approx_eq(p.world_a, eps))
+        assert(wb_rt.approx_eq(p.world_b, eps))
+    }
+}
+
+fn assert_symmetric(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    check_feat: bool,
+    eps: f32,
+) {
+    mut mab := ContactManifold::empty()
+    mut mba := ContactManifold::empty()
+    hab := collide_shapes(shape_a, xf_a, shape_b, xf_b, spec_dist, &mut mab)
+    hba := collide_shapes(shape_b, xf_b, shape_a, xf_a, spec_dist, &mut mba)
+    assert(hab == hba)
+    if !hab {
+        assert(mab.count == u32(0) && mba.count == u32(0))
+        return
+    }
+    assert_manifold_valid(&mab, xf_a, xf_b, spec_dist, eps)
+    assert_manifold_valid(&mba, xf_b, xf_a, spec_dist, eps)
+    assert(mab.count == mba.count)
+    assert(mab.normal.approx_eq(mba.normal.neg(), f32(1.0e-3)))
+
+    n := usize(mab.count)
+    mut used := [false, false, false, false]
+    for i in 0..n {
+        pa := mab.points[i]
+        mut matched := false
+        for j in 0..n {
+            if used[j] { continue }
+            pb := mba.points[j]
+            if pa.world_a.approx_eq(pb.world_b, eps) &&
+                pa.world_b.approx_eq(pb.world_a, eps) &&
+                (pa.penetration - pb.penetration).abs() < eps &&
+                (!check_feat || pa.feature_id == pb.feature_id)
+            {
+                used[j] = true
+                matched = true
+                break
+            }
+        }
+        assert(matched)
+    }
+}
+
+fn max_pair_dist_sq(m: &ContactManifold) -> f32 {
+    n := usize(m.count)
+    mut best := f32(0.0)
+    for i in 0..n {
+        for j in (i + usize(1))..n {
+            d := m.points[i].world_a.distance_sq(m.points[j].world_a)
+            if d > best { best = d }
+        }
+    }
+    best
+}
+
+@test fn narrowphase_sphere_sphere() {
+    s1 := Shape::sphere(f32(1.0))
+    s2 := Shape::sphere(f32(0.5))
+    xa := Transform::new(Vec3::zero(), Quat::identity())
+
+    // Separated miss.
+    mut m := ContactManifold::empty()
+    xb_miss := Transform::new(Vec3::new(f32(2.0), f32(0.0), f32(0.0)), Quat::identity())
+    assert(!collide_sphere_sphere(&s1, &xa, &s2, &xb_miss, f32(0.0), &mut m))
+    assert(m.count == u32(0))
+
+    // Speculative hit when separated by 0.05 within spec_dist 0.1.
+    xb_spec := Transform::new(Vec3::new(f32(1.55), f32(0.0), f32(0.0)), Quat::identity())
+    assert(collide_shapes(&s1, &xa, &s2, &xb_spec, f32(0.1), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_spec, f32(0.1), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(-0.05)).abs() < f32(1.0e-4))
+    assert(m.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) != u32(0))
+    assert_symmetric(&s1, &xa, &s2, &xb_spec, f32(0.1), true, f32(1.0e-4))
+
+    // Grazing touch.
+    xb_touch := Transform::new(Vec3::new(f32(1.5), f32(0.0), f32(0.0)), Quat::identity())
+    assert(collide_sphere_sphere(&s1, &xa, &s2, &xb_touch, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_touch, f32(0.0), f32(1.0e-4))
+    assert(m.points[0].penetration.abs() < f32(1.0e-4))
+
+    // Overlapping.
+    xb_hit := Transform::new(Vec3::new(f32(0.0), f32(1.2), f32(0.0)), Quat::identity())
+    assert(collide_sphere_sphere(&s1, &xa, &s2, &xb_hit, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_hit, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.3)).abs() < f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::unit_y(), f32(1.0e-4)))
+    assert_symmetric(&s1, &xa, &s2, &xb_hit, f32(0.0), true, f32(1.0e-4))
+
+    // Concentric (coincident centers): valid finite unit normal, pen = r1 + r2.
+    assert(collide_sphere_sphere(&s1, &xa, &s2, &xa, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xa, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(1.5)).abs() < f32(1.0e-4))
+}
+
+@test fn narrowphase_sphere_plane() {
+    sphere := Shape::sphere(f32(0.5))
+    plane := Shape::plane(Vec3::unit_y(), f32(0.0))
+    xp := Transform::new(Vec3::new(f32(0.0), f32(1.0), f32(0.0)), Quat::identity())
+    mut m := ContactManifold::empty()
+
+    // Above plane miss.
+    xs_miss := Transform::new(Vec3::new(f32(2.0), f32(2.0), f32(-1.0)), Quat::identity())
+    assert(!collide_sphere_plane(&sphere, &xs_miss, &plane, &xp, f32(0.0), &mut m))
+
+    // Overlapping plane (center at y=1.3 -> dist=0.3, pen=0.2).
+    xs_hit := Transform::new(Vec3::new(f32(2.0), f32(1.3), f32(-1.0)), Quat::identity())
+    assert(collide_sphere_plane(&sphere, &xs_hit, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_hit, &xp, f32(0.0), f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(1.0e-4)))
+    assert((m.points[0].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert_symmetric(&sphere, &xs_hit, &plane, &xp, f32(0.0), true, f32(1.0e-4))
+
+    // Center below plane (deeply penetrating).
+    xs_deep := Transform::new(Vec3::new(f32(0.0), f32(0.6), f32(0.0)), Quat::identity())
+    assert(collide_sphere_plane(&sphere, &xs_deep, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_deep, &xp, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.9)).abs() < f32(1.0e-4))
+
+    // Tilted plane.
+    xp_rot := Transform::new(Vec3::zero(), Quat::from_axis_angle(Vec3::unit_z(), f32(0.5)))
+    xs_tilt := Transform::new(Vec3::new(f32(0.0), f32(0.3), f32(0.0)), Quat::identity())
+    assert_symmetric(&sphere, &xs_tilt, &plane, &xp_rot, f32(0.0), true, f32(1.0e-4))
+
+    // Speculative.
+    xs_spec := Transform::new(Vec3::new(f32(0.0), f32(1.54), f32(0.0)), Quat::identity())
+    assert(collide_sphere_plane(&sphere, &xs_spec, &plane, &xp, f32(0.1), &mut m))
+    assert((m.points[0].penetration - f32(-0.04)).abs() < f32(1.0e-4))
+    assert(m.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) != u32(0))
+}
+
+@test fn narrowphase_sphere_box() {
+    sphere := Shape::sphere(f32(0.5))
+    b := Shape::box_shape(f32(1.0), f32(1.0), f32(1.0))
+    xb := Transform::new(Vec3::new(f32(0.0), f32(0.0), f32(0.0)), Quat::from_axis_angle(Vec3::unit_y(), f32(0.7853982)))
+    mut m := ContactManifold::empty()
+
+    // Outside face hit.
+    xs_face := Transform::new(Vec3::new(f32(0.0), f32(1.3), f32(0.0)), Quat::identity())
+    assert(collide_sphere_box(&sphere, &xs_face, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_face, &xb, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(1.0e-4)))
+    assert_symmetric(&sphere, &xs_face, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Outside corner hit (unrotated box).
+    xb0 := Transform::identity()
+    xs_corner := Transform::new(Vec3::new(f32(1.2), f32(1.2), f32(1.2)), Quat::identity())
+    assert(collide_sphere_box(&sphere, &xs_corner, &b, &xb0, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_corner, &xb0, f32(0.0), f32(1.0e-4))
+    expected_dist := (f32(0.12)).sqrt()
+    assert((m.points[0].penetration - (f32(0.5) - expected_dist)).abs() < f32(1.0e-4))
+    assert_symmetric(&sphere, &xs_corner, &b, &xb0, f32(0.0), true, f32(1.0e-4))
+
+    // Outside miss.
+    xs_miss := Transform::new(Vec3::new(f32(2.0), f32(2.0), f32(2.0)), Quat::identity())
+    assert(!collide_sphere_box(&sphere, &xs_miss, &b, &xb0, f32(0.0), &mut m))
+
+    // Inside box near +X face.
+    xs_in_x := Transform::new(Vec3::new(f32(0.8), f32(0.1), f32(-0.1)), Quat::identity())
+    assert(collide_sphere_box(&sphere, &xs_in_x, &b, &xb0, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_in_x, &xb0, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.7)).abs() < f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::new(f32(-1.0), f32(0.0), f32(0.0)), f32(1.0e-4)))
+    assert_symmetric(&sphere, &xs_in_x, &b, &xb0, f32(0.0), true, f32(1.0e-4))
+
+    // Inside box at center.
+    assert(collide_sphere_box(&sphere, &xb0, &b, &xb0, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xb0, &xb0, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(1.5)).abs() < f32(1.0e-4))
+
+    // Center exactly on +Y face.
+    xs_on := Transform::new(Vec3::new(f32(0.0), f32(1.0), f32(0.0)), Quat::identity())
+    assert(collide_sphere_box(&sphere, &xs_on, &b, &xb0, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_on, &xb0, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.5)).abs() < f32(1.0e-4))
+}
+
+@test fn narrowphase_sphere_capsule() {
+    sphere := Shape::sphere(f32(0.5))
+    cap := Shape::capsule(f32(0.4), f32(1.0))
+    xc := Transform::new(Vec3::zero(), Quat::identity())
+    mut m := ContactManifold::empty()
+
+    // Cylinder side hit.
+    xs_side := Transform::new(Vec3::new(f32(0.7), f32(0.2), f32(0.0)), Quat::identity())
+    assert(collide_sphere_capsule(&sphere, &xs_side, &cap, &xc, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_side, &xc, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert_symmetric(&sphere, &xs_side, &cap, &xc, f32(0.0), true, f32(1.0e-4))
+
+    // Top cap hit.
+    xs_top := Transform::new(Vec3::new(f32(0.0), f32(1.6), f32(0.0)), Quat::identity())
+    assert(collide_sphere_capsule(&sphere, &xs_top, &cap, &xc, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_top, &xc, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.3)).abs() < f32(1.0e-4))
+    assert_symmetric(&sphere, &xs_top, &cap, &xc, f32(0.0), true, f32(1.0e-4))
+
+    // Sphere center right on capsule spine.
+    xs_spine := Transform::new(Vec3::new(f32(0.0), f32(0.3), f32(0.0)), Quat::identity())
+    assert(collide_sphere_capsule(&sphere, &xs_spine, &cap, &xc, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xs_spine, &xc, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.9)).abs() < f32(1.0e-4))
+
+    // Miss.
+    xs_miss := Transform::new(Vec3::new(f32(1.5), f32(0.0), f32(0.0)), Quat::identity())
+    assert(!collide_sphere_capsule(&sphere, &xs_miss, &cap, &xc, f32(0.0), &mut m))
+
+    // Degenerate capsule (half_height = 0).
+    cap0 := Shape::capsule(f32(0.4), f32(0.0))
+    xs0 := Transform::new(Vec3::new(f32(0.6), f32(0.0), f32(0.0)), Quat::identity())
+    assert(collide_sphere_capsule(&sphere, &xs0, &cap0, &xc, f32(0.0), &mut m))
+    assert((m.points[0].penetration - f32(0.3)).abs() < f32(1.0e-4))
+    assert_symmetric(&sphere, &xs0, &cap0, &xc, f32(0.0), true, f32(1.0e-4))
+}
+
+@test fn narrowphase_capsule_plane() {
+    cap := Shape::capsule(f32(0.5), f32(1.0))
+    plane := Shape::plane(Vec3::unit_y(), f32(0.0))
+    xp := Transform::identity()
+    mut m := ContactManifold::empty()
+
+    // Horizontal capsule resting/penetrating: MUST emit 2 contacts with distinct feature IDs!
+    xh := Transform::new(Vec3::new(f32(0.0), f32(0.4), f32(0.0)), Quat::from_rotation_z(f32(1.5707963)))
+    assert(collide_capsule_plane(&cap, &xh, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xh, &xp, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert(m.points[0].feature_id != m.points[1].feature_id)
+    assert((m.points[0].penetration - f32(0.1)).abs() < f32(1.0e-4))
+    assert((m.points[1].penetration - f32(0.1)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap, &xh, &plane, &xp, f32(0.0), true, f32(1.0e-4))
+
+    // Vertical capsule: 1 contact at bottom cap.
+    xv := Transform::new(Vec3::new(f32(0.0), f32(1.3), f32(0.0)), Quat::identity())
+    assert(collide_capsule_plane(&cap, &xv, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xv, &xp, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(1))
+    assert((m.points[0].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap, &xv, &plane, &xp, f32(0.0), true, f32(1.0e-4))
+
+    // Miss.
+    xmiss := Transform::new(Vec3::new(f32(0.0), f32(2.0), f32(0.0)), Quat::identity())
+    assert(!collide_capsule_plane(&cap, &xmiss, &plane, &xp, f32(0.0), &mut m))
+}
+
+@test fn narrowphase_capsule_capsule() {
+    cap := Shape::capsule(f32(0.4), f32(1.0))
+    mut m := ContactManifold::empty()
+
+    // Parallel overlapping capsules -> 2 contacts!
+    xa := Transform::new(Vec3::new(f32(0.0), f32(0.0), f32(0.0)), Quat::identity())
+    xb := Transform::new(Vec3::new(f32(0.6), f32(0.5), f32(0.0)), Quat::identity())
+    assert(collide_capsule_capsule(&cap, &xa, &cap, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert(m.points[0].feature_id != m.points[1].feature_id)
+    assert((m.points[0].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert((m.points[1].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap, &xa, &cap, &xb, f32(0.0), false, f32(1.0e-4))
+
+    // Parallel non-overlapping end-to-end (miss then hit).
+    xb_far := Transform::new(Vec3::new(f32(0.0), f32(3.0), f32(0.0)), Quat::identity())
+    assert(!collide_capsule_capsule(&cap, &xa, &cap, &xb_far, f32(0.0), &mut m))
+    xb_end := Transform::new(Vec3::new(f32(0.0), f32(2.6), f32(0.0)), Quat::identity())
+    assert(collide_capsule_capsule(&cap, &xa, &cap, &xb_end, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_end, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(1))
+    assert((m.points[0].penetration - f32(0.2)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap, &xa, &cap, &xb_end, f32(0.0), false, f32(1.0e-4))
+
+    // Skew crossing capsules (A along Y at x=0, B along X at z=0.5).
+    xb_skew := Transform::new(Vec3::new(f32(0.0), f32(0.1), f32(0.5)), Quat::from_rotation_z(f32(1.5707963)))
+    assert(collide_capsule_capsule(&cap, &xa, &cap, &xb_skew, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_skew, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(1))
+    assert((m.points[0].penetration - f32(0.3)).abs() < f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::unit_z(), f32(1.0e-4)))
+    assert_symmetric(&cap, &xa, &cap, &xb_skew, f32(0.0), false, f32(1.0e-4))
+
+    // Axes intersecting directly (dist == 0).
+    xb_cross := Transform::new(Vec3::zero(), Quat::from_rotation_z(f32(1.5707963)))
+    assert(collide_capsule_capsule(&cap, &xa, &cap, &xb_cross, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_cross, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.8)).abs() < f32(1.0e-4))
+
+    // Degenerate zero-height capsules.
+    cap0 := Shape::capsule(f32(0.5), f32(0.0))
+    xb0 := Transform::new(Vec3::new(f32(0.7), f32(0.0), f32(0.0)), Quat::identity())
+    assert(collide_capsule_capsule(&cap0, &xa, &cap0, &xb0, f32(0.0), &mut m))
+    assert((m.points[0].penetration - f32(0.3)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap0, &xa, &cap0, &xb0, f32(0.0), false, f32(1.0e-4))
+}
+
+@test fn narrowphase_capsule_box() {
+    cap := Shape::capsule(f32(0.4), f32(1.0))
+    b := Shape::box_shape(f32(1.0), f32(1.0), f32(1.0))
+    xb := Transform::identity()
+    mut m := ContactManifold::empty()
+
+    // Outside parallel horizontal capsule above top face -> 2 contacts!
+    xc_out := Transform::new(Vec3::new(f32(0.0), f32(1.25), f32(0.0)), Quat::from_rotation_z(f32(1.5707963)))
+    assert(collide_capsule_box(&cap, &xc_out, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_out, &xb, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert(m.points[0].feature_id != m.points[1].feature_id)
+    assert((m.points[0].penetration - f32(0.15)).abs() < f32(1.0e-4))
+    assert((m.points[1].penetration - f32(0.15)).abs() < f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(1.0e-4)))
+    assert_symmetric(&cap, &xc_out, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Outside parallel horizontal capsule overhanging both box sides (hh=1.2 > hx=1.0) -> 2 contacts!
+    cap_long := Shape::capsule(f32(0.4), f32(1.2))
+    assert(collide_capsule_box(&cap_long, &xc_out, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_out, &xb, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert(m.points[0].feature_id != m.points[1].feature_id)
+    assert((m.points[0].penetration - f32(0.15)).abs() < f32(1.0e-4))
+    assert((m.points[1].penetration - f32(0.15)).abs() < f32(1.0e-4))
+    assert((m.points[0].world_b.x - f32(-1.0)).abs() < f32(1.0e-3) || (m.points[1].world_b.x - f32(-1.0)).abs() < f32(1.0e-3))
+    assert((m.points[0].world_b.x - f32(1.0)).abs() < f32(1.0e-3) || (m.points[1].world_b.x - f32(1.0)).abs() < f32(1.0e-3))
+    assert_symmetric(&cap_long, &xc_out, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Outside parallel horizontal capsule overhanging one side (x=0.5, hh=1.0 -> spans [-0.5, 1.5]) -> 2 contacts!
+    xc_one_side := Transform::new(Vec3::new(f32(0.5), f32(1.25), f32(0.0)), Quat::from_rotation_z(f32(1.5707963)))
+    assert(collide_capsule_box(&cap, &xc_one_side, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_one_side, &xb, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert(m.points[0].feature_id != m.points[1].feature_id)
+    assert((m.points[0].penetration - f32(0.15)).abs() < f32(1.0e-4))
+    assert((m.points[1].penetration - f32(0.15)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap, &xc_one_side, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Outside grazing box corner diagonally.
+    xc_corner := Transform::new(Vec3::new(f32(1.2), f32(1.2), f32(1.2)), Quat::from_rotation_x(f32(0.5)))
+    assert(collide_capsule_box(&cap, &xc_corner, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_corner, &xb, f32(0.0), f32(1.0e-4))
+    assert_symmetric(&cap, &xc_corner, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Outside miss.
+    xc_miss := Transform::new(Vec3::new(f32(3.0), f32(0.0), f32(0.0)), Quat::identity())
+    assert(!collide_capsule_box(&cap, &xc_miss, &b, &xb, f32(0.0), &mut m))
+
+    // Inside: horizontal capsule sunk into top face -> 2 contacts!
+    xc_in_h := Transform::new(Vec3::new(f32(0.0), f32(0.85), f32(0.0)), Quat::from_rotation_z(f32(1.5707963)))
+    assert(collide_capsule_box(&cap, &xc_in_h, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_in_h, &xb, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert((m.points[0].penetration - f32(0.55)).abs() < f32(1.0e-4))
+    assert_symmetric(&cap, &xc_in_h, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Inside: vertical capsule piercing top face (p0 at y=0.6, p1 at y=2.6).
+    xc_in_v := Transform::new(Vec3::new(f32(0.0), f32(1.6), f32(0.0)), Quat::identity())
+    assert(collide_capsule_box(&cap, &xc_in_v, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_in_v, &xb, f32(0.0), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(0.8)).abs() < f32(1.0e-4))
+    assert(m.normal.approx_eq(Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(1.0e-4)))
+    assert_symmetric(&cap, &xc_in_v, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Inside: diagonal capsule crossing box edge (tests edge-axis case).
+    xc_edge := Transform::new(
+        Vec3::new(f32(0.92), f32(0.92), f32(0.0)),
+        Quat::from_axis_angle(Vec3::new(f32(1.0), f32(-1.0), f32(0.0)).normalize(), f32(1.5707963)),
+    )
+    assert(collide_capsule_box(&cap, &xc_edge, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xc_edge, &xb, f32(0.0), f32(1.0e-4))
+    assert_symmetric(&cap, &xc_edge, &b, &xb, f32(0.0), true, f32(1.0e-4))
+
+    // Deeply inside box center.
+    assert(collide_capsule_box(&cap, &xb, &b, &xb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xb, &xb, f32(0.0), f32(1.0e-4))
+
+    // Rotated box + capsule outside speculative.
+    xb_rot := Transform::new(Vec3::new(f32(1.0), f32(2.0), f32(-1.0)), Quat::from_euler_yxz(f32(0.3), f32(0.6), f32(-0.2)))
+    xc_spec := Transform::new(
+        xb_rot.pos.add(xb_rot.rot.rotate_vec3(Vec3::new(f32(0.0), f32(1.45), f32(0.0)))),
+        xb_rot.rot.mul(Quat::from_rotation_z(f32(1.5707963))),
+    )
+    assert(collide_capsule_box(&cap, &xc_spec, &b, &xb_rot, f32(0.1), &mut m))
+    assert_manifold_valid(&m, &xc_spec, &xb_rot, f32(0.1), f32(1.0e-4))
+    assert(m.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) != u32(0))
+}
+
+@test fn narrowphase_box_plane() {
+    b := Shape::box_shape(f32(0.5), f32(0.5), f32(0.5))
+    plane := Shape::plane(Vec3::unit_y(), f32(0.0))
+    xp := Transform::identity()
+    mut m := ContactManifold::empty()
+
+    // Flat resting on ground -> 4 coplanar contacts with distinct feature IDs.
+    xf_flat := Transform::new(Vec3::new(f32(0.0), f32(0.45), f32(0.0)), Quat::from_rotation_y(f32(0.4)))
+    assert(collide_box_plane(&b, &xf_flat, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xf_flat, &xp, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(4))
+    for i in 0..4 {
+        assert((m.points[i].penetration - f32(0.05)).abs() < f32(1.0e-4))
+        for j in (i + 1)..4 {
+            assert(m.points[i].feature_id != m.points[j].feature_id)
+        }
+    }
+    assert_symmetric(&b, &xf_flat, &plane, &xp, f32(0.0), true, f32(1.0e-4))
+
+    // Tilted 45 deg about Z -> 2 bottom edge contacts.
+    xf_edge := Transform::new(Vec3::new(f32(0.0), f32(0.65), f32(0.0)), Quat::from_rotation_z(f32(0.7853982)))
+    assert(collide_box_plane(&b, &xf_edge, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xf_edge, &xp, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(2))
+    assert_symmetric(&b, &xf_edge, &plane, &xp, f32(0.0), true, f32(1.0e-4))
+
+    // Deeply submerged box (all 8 corners below plane) -> picks 4 deepest bottom corners!
+    xf_sub := Transform::new(Vec3::new(f32(0.0), f32(-2.0), f32(0.0)), Quat::from_rotation_x(f32(0.05)))
+    assert(collide_box_plane(&b, &xf_sub, &plane, &xp, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xf_sub, &xp, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(4))
+    for i in 0..4 {
+        assert(m.points[i].penetration > f32(2.3))
+    }
+
+    // Above plane miss.
+    xf_miss := Transform::new(Vec3::new(f32(0.0), f32(1.0), f32(0.0)), Quat::identity())
+    assert(!collide_box_plane(&b, &xf_miss, &plane, &xp, f32(0.0), &mut m))
+}
+
+@test fn narrowphase_box_box_stacking_clipping_edges_and_symmetry() {
+    b := Shape::box_shape(f32(0.5), f32(0.5), f32(0.5))
+    xa := Transform::identity()
+    mut m := ContactManifold::empty()
+
+    // 1. Separated miss.
+    xb_miss := Transform::new(Vec3::new(f32(1.1), f32(0.0), f32(0.0)), Quat::identity())
+    assert(!collide_box_box(&b, &xa, &b, &xb_miss, f32(0.0), &mut m))
+    assert(m.count == u32(0))
+
+    // 2. Parallel stacked unit boxes -> 4 coplanar contacts.
+    xb_stack := Transform::new(Vec3::new(f32(0.0), f32(0.95), f32(0.0)), Quat::identity())
+    assert(collide_box_box(&b, &xa, &b, &xb_stack, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_stack, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(4))
+    assert(m.normal.approx_eq(Vec3::unit_y(), f32(1.0e-4)))
+    for i in 0..4 {
+        assert((m.points[i].penetration - f32(0.05)).abs() < f32(1.0e-4))
+        for j in (i + 1)..4 {
+            assert(m.points[i].feature_id != m.points[j].feature_id)
+        }
+    }
+    assert_symmetric(&b, &xa, &b, &xb_stack, f32(0.0), false, f32(1.0e-4))
+
+    // Deterministic feature IDs across repeated calls.
+    mut m2 := ContactManifold::empty()
+    assert(collide_box_box(&b, &xa, &b, &xb_stack, f32(0.0), &mut m2))
+    for i in 0..4 {
+        assert(m.points[i].feature_id == m2.points[i].feature_id)
+    }
+
+    // 3. Rotated 45 deg box-on-box stacking (8-vertex octagon reduced to 4 max-area coplanar contacts!).
+    xb_rot45 := Transform::new(Vec3::new(f32(0.0), f32(0.96), f32(0.0)), Quat::from_rotation_y(f32(0.7853982)))
+    assert(collide_box_box(&b, &xa, &b, &xb_rot45, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_rot45, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(4))
+    assert(m.normal.approx_eq(Vec3::unit_y(), f32(1.0e-4)))
+    for i in 0..4 {
+        assert((m.points[i].penetration - f32(0.04)).abs() < f32(1.0e-4))
+        for j in (i + 1)..4 {
+            assert(m.points[i].feature_id != m.points[j].feature_id)
+        }
+    }
+    // Inscribed regular octagon diameter across opposite edges is sqrt(4 - 2*sqrt(2)) ~= 1.0824.
+    assert(max_pair_dist_sq(&m) > f32(1.1))
+    // Swapped order produces an equally valid max-area inscribed square of the same octagon.
+    mut m_ba := ContactManifold::empty()
+    assert(collide_box_box(&b, &xb_rot45, &b, &xa, f32(0.0), &mut m_ba))
+    assert_manifold_valid(&m_ba, &xb_rot45, &xa, f32(0.0), f32(1.0e-4))
+    assert(m_ba.count == u32(4))
+    assert(m_ba.normal.approx_eq(m.normal.neg(), f32(1.0e-4)))
+    assert((max_pair_dist_sq(&m_ba) - max_pair_dist_sq(&m)).abs() < f32(1.0e-3))
+
+    // 4. Shifted partial overlap box-on-box -> 4 clipped contacts.
+    xb_shift := Transform::new(Vec3::new(f32(0.4), f32(0.97), f32(0.3)), Quat::identity())
+    assert(collide_box_box(&b, &xa, &b, &xb_shift, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_shift, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(4))
+    assert_symmetric(&b, &xa, &b, &xb_shift, f32(0.0), false, f32(1.0e-4))
+
+    // 5. Edge-edge 45 deg X-crossing (rotated 45 deg around X and Z so edges meet at center).
+    ea := Transform::new(Vec3::zero(), Quat::from_rotation_x(f32(0.7853982)))
+    eb := Transform::new(Vec3::new(f32(0.0), f32(1.32), f32(0.0)), Quat::from_rotation_z(f32(0.7853982)))
+    assert(collide_box_box(&b, &ea, &b, &eb, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &ea, &eb, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(1))
+    expected_pen := (f32(2.0)).sqrt() - f32(1.32)
+    assert((m.points[0].penetration - expected_pen).abs() < f32(1.0e-3))
+    assert(m.normal.approx_eq(Vec3::unit_y(), f32(1.0e-3)))
+    assert_symmetric(&b, &ea, &b, &eb, f32(0.0), false, f32(1.0e-3))
+
+    // Grazing edge-edge miss just past sqrt(2).
+    eb_miss := Transform::new(Vec3::new(f32(0.0), f32(1.45), f32(0.0)), Quat::from_rotation_z(f32(0.7853982)))
+    assert(!collide_box_box(&b, &ea, &b, &eb_miss, f32(0.0), &mut m))
+
+    // 6. Near-parallel tiny angle (0.1 deg) -> face axis bias wins, zero NaN/Inf.
+    xb_tiny := Transform::new(Vec3::new(f32(0.0), f32(0.99), f32(0.0)), Quat::from_rotation_y(f32(0.001745)))
+    assert(collide_box_box(&b, &xa, &b, &xb_tiny, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_tiny, f32(0.0), f32(1.0e-4))
+    assert(m.count == u32(4))
+    assert(m.normal.approx_eq(Vec3::unit_y(), f32(1.0e-4)))
+
+    // 7. Arbitrary rotated penetrating boxes (symmetry + invariants).
+    tall := Shape::box_shape(f32(0.3), f32(1.0), f32(0.6))
+    xt1 := Transform::new(Vec3::new(f32(0.2), f32(-0.1), f32(0.05)), Quat::from_euler_yxz(f32(0.4), f32(-0.7), f32(0.2)))
+    xt2 := Transform::new(Vec3::new(f32(0.6), f32(0.3), f32(-0.2)), Quat::from_euler_yxz(f32(-0.5), f32(1.1), f32(0.3)))
+    assert_symmetric(&b, &xt1, &tall, &xt2, f32(0.0), false, f32(1.0e-3))
+
+    // 8. Concentric boxes: finite valid contact.
+    assert(collide_box_box(&b, &xa, &tall, &xa, f32(0.0), &mut m))
+    assert_manifold_valid(&m, &xa, &xa, f32(0.0), f32(1.0e-4))
+
+    // 9. Speculative separation.
+    xb_spec := Transform::new(Vec3::new(f32(0.0), f32(1.03), f32(0.0)), Quat::identity())
+    assert(collide_box_box(&b, &xa, &b, &xb_spec, f32(0.05), &mut m))
+    assert_manifold_valid(&m, &xa, &xb_spec, f32(0.05), f32(1.0e-4))
+    assert((m.points[0].penetration - f32(-0.03)).abs() < f32(1.0e-4))
+    assert(m.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) != u32(0))
+}
+
+@test fn narrowphase_convex_dispatch_returns_false() {
+    h := Shape::convex_hull(u32(0))
+    s := Shape::sphere(f32(1.0))
+    x := Transform::identity()
+    mut m := ContactManifold::empty()
+    m.count = u32(2)
+    assert(!collide_shapes(&h, &x, &s, &x, f32(0.0), &mut m))
+    assert(m.count == u32(0))
+    assert(!collide_shapes(&s, &x, &h, &x, f32(0.0), &mut m))
+    assert(m.count == u32(0))
+    assert(!collide_shapes(&h, &x, &h, &x, f32(0.0), &mut m))
+    assert(m.count == u32(0))
+
+    // Plane-Plane returns false cleanly.
+    p := Shape::plane(Vec3::unit_y(), f32(0.0))
+    assert(!collide_shapes(&p, &x, &p, &x, f32(0.0), &mut m))
+    assert(m.count == u32(0))
+}
+
+fn assert_same_feature_id_set(a: &ContactManifold, b: &ContactManifold) {
+    assert(a.count == b.count)
+    n := usize(a.count)
+    for i in 0..n {
+        mut found := false
+        for j in 0..n {
+            if a.points[i].feature_id == b.points[j].feature_id {
+                found = true
+                break
+            }
+        }
+        assert(found)
+    }
+}
+
+@test fn narrowphase_box_box_feature_id_stability_under_micro_drift() {
+    b := Shape::box_shape(f32(0.5), f32(0.5), f32(0.5))
+    xa := Transform::new(Vec3::new(f32(0.0), f32(7.5), f32(0.0)), Quat::identity())
+    xb_base := Transform::new(Vec3::new(f32(0.0), f32(8.499), f32(0.0)), Quat::identity())
+    mut m_base := ContactManifold::empty()
+    assert(collide_box_box(&b, &xa, &b, &xb_base, f32(0.01), &mut m_base))
+    assert(m_base.count == u32(4))
+    assert(m_base.normal.approx_eq(Vec3::unit_y(), f32(1.0e-4)))
+
+    // Test 1e-6 .. 1e-4 lateral, vertical, and rotational perturbations (simulating box_stack_15).
+    perts: [Transform; 6] = [
+        Transform::new(Vec3::new(f32(1.0e-6), f32(8.499), f32(-1.0e-6)), Quat::identity()),
+        Transform::new(Vec3::new(f32(-1.0e-4), f32(8.4989), f32(1.0e-4)), Quat::identity()),
+        Transform::new(Vec3::new(f32(5.0e-5), f32(8.4991), f32(-5.0e-5)), Quat::from_rotation_y(f32(1.0e-4))),
+        Transform::new(Vec3::new(f32(-3.0e-5), f32(8.499), f32(4.0e-5)), Quat::from_rotation_x(f32(1.0e-4))),
+        Transform::new(Vec3::new(f32(2.0e-5), f32(8.499), f32(2.0e-5)), Quat::from_rotation_z(f32(-1.0e-4))),
+        Transform::new(Vec3::new(f32(1.0e-4), f32(8.499), f32(1.0e-4)), Quat::from_euler_yxz(f32(5.0e-5), f32(-5.0e-5), f32(5.0e-5))),
+    ]
+    mut m_pert := ContactManifold::empty()
+    for i in 0..6 {
+        assert(collide_box_box(&b, &xa, &b, &perts[i], f32(0.01), &mut m_pert))
+        assert_manifold_valid(&m_pert, &xa, &perts[i], f32(0.01), f32(5.0e-4))
+        assert(m_pert.normal.approx_eq(m_base.normal, f32(5.0e-4)))
+        assert_same_feature_id_set(&m_base, &m_pert)
+    }
+
+    // Also verify exact symmetry of the unperturbed stacked pair (normal negated, same 4 corners).
+    assert_symmetric(&b, &xa, &b, &xb_base, f32(0.01), false, f32(1.0e-4))
+
+    // 1 deg yawed + shifted box (falls through Fast Path 2 to general clipper so local_b stays inside B).
+    xb_yaw1 := Transform::new(Vec3::new(f32(0.15), f32(8.48), f32(-0.1)), Quat::from_rotation_y(f32(0.01745329)))
+    assert(collide_box_box(&b, &xa, &b, &xb_yaw1, f32(0.0), &mut m_pert))
+    assert_manifold_valid(&m_pert, &xa, &xb_yaw1, f32(0.0), f32(1.0e-4))
+    for i in 0..usize(m_pert.count) {
+        la := m_pert.points[i].local_a
+        lb := m_pert.points[i].local_b
+        assert(la.x.abs() <= f32(0.5005) && la.y.abs() <= f32(0.5005) && la.z.abs() <= f32(0.5005))
+        assert(lb.x.abs() <= f32(0.5005) && lb.y.abs() <= f32(0.5005) && lb.z.abs() <= f32(0.5005))
+    }
+    assert_symmetric(&b, &xa, &b, &xb_yaw1, f32(0.0), false, f32(1.0e-4))
+
+    // Wide 10 m platform yawed 1 deg + shifted: exact corner containment check.
+    plat := Shape::box_shape(f32(5.0), f32(0.5), f32(5.0))
+    xp_a := Transform::identity()
+    xp_b := Transform::new(Vec3::new(f32(1.0), f32(0.96), f32(-0.5)), Quat::from_rotation_y(f32(0.01745329)))
+    assert(collide_box_box(&plat, &xp_a, &plat, &xp_b, f32(0.0), &mut m_pert))
+    assert_manifold_valid(&m_pert, &xp_a, &xp_b, f32(0.0), f32(1.0e-4))
+    for i in 0..usize(m_pert.count) {
+        la := m_pert.points[i].local_a
+        lb := m_pert.points[i].local_b
+        assert(la.x.abs() <= f32(5.0005) && la.y.abs() <= f32(0.5005) && la.z.abs() <= f32(5.0005))
+        assert(lb.x.abs() <= f32(5.0005) && lb.y.abs() <= f32(0.5005) && lb.z.abs() <= f32(5.0005))
+    }
+}

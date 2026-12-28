@@ -1,0 +1,8 @@
+name = "kraft-bench"
+version = "0.1.0"
+dunder = "2.8"
+root = "src/main.ddr"
+
+[dependencies]
+kraft = { path = "../..", capabilities = ["unsafe"] }
+prick = { path = "../../../prick", capabilities = ["unsafe"] }

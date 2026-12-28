@@ -1,0 +1,2881 @@
+// Analytic 3D collision detection and contact manifold generation (pure Dunder 2.8.0).
+// Supports all 9 analytic shape pairs symmetrically with zero heap allocations:
+//   1. Sphere - Sphere
+//   2. Sphere - Plane
+//   3. Sphere - Box (OBB closest point, outside & inside)
+//   4. Sphere - Capsule
+//   5. Capsule - Plane (up to 2 endpoint contacts)
+//   6. Capsule - Capsule (Ericson RTCD segment-segment + parallel 2-point manifold)
+//   7. Capsule - Box (exact piecewise-quadratic outside + SAT/clip inside)
+//   8. Box - Plane (up to 4 deepest corners with deterministic feature IDs)
+//   9. Box - Box (15-axis SAT with face bias, edge guard, Sutherland-Hodgman clipping,
+//                 area-maximizing 4-point reduction, and deterministic feature IDs)
+//
+// Codegen notes (Dunder 2.8.0 ARM64):
+//   - Flat f32 locals avoid 12B Vec3 sret/stack copy thrashing in hot paths.
+//   - Branch-minimal fmin/fmax/fclamp replace std f32::min/max/clamp (~25 insns each).
+//   - Direct scalar quat read + basis math avoids out-of-line _quat_v_to_cols / _F32x4::get.
+//   - Explicit [T; N] annotations guarantee zero heap allocations per pair.
+//
+// Conventions (matching src/types.ddr):
+//   - Contact normal points from body A -> body B.
+//   - Separating B from A moves B along +normal, A along -normal.
+//   - dot(world_a - world_b, normal) == penetration (>= -spec_dist).
+//   - Plane signed distance: dot(normal, p) - d >= 0 is outside/above.
+//   - Capsule local segment: (0, -half_height, 0) to (0, +half_height, 0).
+capability unsafe
+
+import std.simd.F32x4
+import prick.quat.Quat
+import prick.vec.Vec3
+import .types.{
+    ContactManifold,
+    MANIFOLD_FLAG_SPECULATIVE,
+    SHAPE_BOX,
+    SHAPE_CAPSULE,
+    SHAPE_CONVEX_HULL,
+    SHAPE_PLANE,
+    SHAPE_SPHERE,
+    Shape,
+    Transform,
+}
+
+// Feature ID namespace tags (upper 16 bits keep pairs distinguishable).
+const FEAT_SPHERE_SPHERE: u32 = u32(0x1100_0000)
+const FEAT_SPHERE_PLANE: u32 = u32(0x1200_0000)
+const FEAT_SPHERE_BOX_OUT: u32 = u32(0x1300_0000)
+const FEAT_SPHERE_BOX_IN: u32 = u32(0x1301_0000)
+const FEAT_SPHERE_CAPSULE: u32 = u32(0x1400_0000)
+const FEAT_CAPSULE_PLANE: u32 = u32(0x1500_0000)
+const FEAT_CAPSULE_CAPSULE: u32 = u32(0x1600_0000)
+const FEAT_CAPSULE_BOX_OUT: u32 = u32(0x1700_0000)
+const FEAT_CAPSULE_BOX_FACE: u32 = u32(0x1701_0000)
+const FEAT_CAPSULE_BOX_EDGE: u32 = u32(0x1702_0000)
+const FEAT_BOX_PLANE: u32 = u32(0x1800_0000)
+const FEAT_BOX_BOX_FACE: u32 = u32(0x1901_0000)
+const FEAT_BOX_BOX_EDGE: u32 = u32(0x1902_0000)
+
+// ---- Flat Scalar Math Helpers (zero sret, zero NaN-branch bloat) ----
+
+@inline(always)
+@thread_safe
+fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+@thread_safe
+fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+@thread_safe
+fn fmax0(a: f32) -> f32 {
+    if a > f32(0.0) { a } else { f32(0.0) }
+}
+
+@inline(always)
+@thread_safe
+fn fclamp(x: f32, lo: f32, hi: f32) -> f32 {
+    t := if x < lo { lo } else { x }
+    if t > hi { hi } else { t }
+}
+
+@inline(always)
+@thread_safe
+fn is_fin(x: f32) -> bool {
+    x.to_bits().bit_and(i32(0x7f80_0000)) != i32(0x7f80_0000)
+}
+
+@inline(always)
+@thread_safe
+fn dot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ax * bx + ay * by + az * bz
+}
+
+@inline(always)
+@thread_safe
+fn len_sq3(x: f32, y: f32, z: f32) -> f32 {
+    x * x + y * y + z * z
+}
+
+// Fast Quat [x, y, z, w] reader via [F32x4; 1] (single ldr q; str q; avoids 62-insn to_array() tuple bounce).
+@inline(always)
+@thread_safe
+fn q_is_id_f32(qx: f32, qy: f32, qz: f32) -> bool {
+    qx.to_bits().bit_or(qy.to_bits()).bit_or(qz.to_bits()).bit_and(i32(0x7fff_ffff)) == i32(0)
+}
+
+// Read Quat [x, y, z, w] directly via [F32x4; 1].
+@inline(always)
+@thread_safe
+fn quat_xyzw(q: &Quat) -> (f32, f32, f32, f32) {
+    qa: [F32x4; 1] = [q.to_f32x4()]
+    p := qa.as_ptr().cast<f32>()
+    unsafe { (p.read(), p.add(usize(1)).read(), p.add(usize(2)).read(), p.add(usize(3)).read()) }
+}
+
+// Unit quaternion to orthonormal basis columns (c0, c1, c2) as 9 flat f32 locals.
+@inline(always)
+@thread_safe
+fn quat_basis9(q: &Quat) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    qa: [F32x4; 1] = [q.to_f32x4()]
+    p := qa.as_ptr().cast<f32>()
+    qx := unsafe { p.read() }
+    qy := unsafe { p.add(usize(1)).read() }
+    qz := unsafe { p.add(usize(2)).read() }
+    qw := unsafe { p.add(usize(3)).read() }
+    x2 := qx + qx; y2 := qy + qy; z2 := qz + qz
+    xx := qx * x2; xy := qx * y2; xz := qx * z2
+    yy := qy * y2; yz := qy * z2; zz := qz * z2
+    wx := qw * x2; wy := qw * y2; wz := qw * z2
+    one := f32(1.0)
+    (
+        one - (yy + zz), xy + wz, xz - wy,
+        xy - wz, one - (xx + zz), yz + wx,
+        xz + wy, yz - wx, one - (xx + yy),
+    )
+}
+
+// Unit quaternion Y-axis column directly from components.
+@inline(always)
+@thread_safe
+fn quat_axis_y_xyzw(qx: f32, qy: f32, qz: f32, qw: f32) -> (f32, f32, f32) {
+    x2 := qx + qx; y2 := qy + qy; z2 := qz + qz
+    (qx * y2 - qw * z2, f32(1.0) - (qx * x2 + qz * z2), qy * z2 + qw * x2)
+}
+
+// Unit quaternion Y-axis column (capsule spine direction).
+@inline(always)
+@thread_safe
+fn quat_axis_y(q: &Quat) -> (f32, f32, f32) {
+    qa: [F32x4; 1] = [q.to_f32x4()]
+    p := qa.as_ptr().cast<f32>()
+    qx := unsafe { p.read() }
+    qy := unsafe { p.add(usize(1)).read() }
+    qz := unsafe { p.add(usize(2)).read() }
+    qw := unsafe { p.add(usize(3)).read() }
+    quat_axis_y_xyzw(qx, qy, qz, qw)
+}
+
+// Fast scalar Rodrigues rotation by unit quaternion (qx, qy, qz, qw) without mul_add spill bloat.
+@inline(always)
+@thread_safe
+fn qrot(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+    two := f32(2.0)
+    tx := (qy * vz - qz * vy) * two
+    ty := (qz * vx - qx * vz) * two
+    tz := (qx * vy - qy * vx) * two
+    (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+}
+
+// Fast scalar inverse rotation by unit quaternion (conjugate: negate x, y, z).
+@inline(always)
+@thread_safe
+fn qinv_rot(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+    if q_is_id_f32(qx, qy, qz) {
+        return (vx, vy, vz)
+    }
+    qrot(-qx, -qy, -qz, qw, vx, vy, vz)
+}
+
+// Zero-tuple inverse rotation writing directly to dst (avoids ~50-insn tuple stack bounce).
+@inline(always)
+@thread_safe
+fn qinv_rot_xyzw_to(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32, dst: &mut Vec3) {
+    if q_is_id_f32(qx, qy, qz) {
+        dst.x = vx; dst.y = vy; dst.z = vz
+        return
+    }
+    nqx := -qx; nqy := -qy; nqz := -qz
+    two := f32(2.0)
+    tx := (nqy * vz - nqz * vy) * two
+    ty := (nqz * vx - nqx * vz) * two
+    tz := (nqx * vy - nqy * vx) * two
+    dst.x = vx + qw * tx + (nqy * tz - nqz * ty)
+    dst.y = vy + qw * ty + (nqz * tx - nqx * tz)
+    dst.z = vz + qw * tz + (nqx * ty - nqy * tx)
+}
+
+// Zero-tuple inverse rotation + local Y offset writing directly to dst.
+@inline(always)
+@thread_safe
+fn qinv_rot_xyzw_add_y_to(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32, dy: f32, dst: &mut Vec3) {
+    if q_is_id_f32(qx, qy, qz) {
+        dst.x = vx; dst.y = vy + dy; dst.z = vz
+        return
+    }
+    nqx := -qx; nqy := -qy; nqz := -qz
+    two := f32(2.0)
+    tx := (nqy * vz - nqz * vy) * two
+    ty := (nqz * vx - nqx * vz) * two
+    tz := (nqx * vy - nqy * vx) * two
+    dst.x = vx + qw * tx + (nqy * tz - nqz * ty)
+    dst.y = vy + qw * ty + (nqz * tx - nqx * tz) + dy
+    dst.z = vz + qw * tz + (nqx * ty - nqy * tx)
+}
+
+// Zero-tuple inverse rotation from &Quat directly into dst (inline [F32x4; 1] + u32 identity check).
+@inline(always)
+@thread_safe
+fn qinv_rot_to(q: &Quat, vx: f32, vy: f32, vz: f32, dst: &mut Vec3) {
+    qa: [F32x4; 1] = [q.to_f32x4()]
+    pu := qa.as_ptr().cast<u32>()
+    if unsafe { pu.read().bit_or(pu.add(usize(1)).read()).bit_or(pu.add(usize(2)).read()).bit_and(u32(0x7fff_ffff)) == u32(0) } {
+        dst.x = vx; dst.y = vy; dst.z = vz
+        return
+    }
+    p := qa.as_ptr().cast<f32>()
+    qx := unsafe { -p.read() }
+    qy := unsafe { -p.add(usize(1)).read() }
+    qz := unsafe { -p.add(usize(2)).read() }
+    qw := unsafe { p.add(usize(3)).read() }
+    two := f32(2.0)
+    tx := (qy * vz - qz * vy) * two
+    ty := (qz * vx - qx * vz) * two
+    tz := (qx * vy - qy * vx) * two
+    dst.x = vx + qw * tx + (qy * tz - qz * ty)
+    dst.y = vy + qw * ty + (qz * tx - qx * tz)
+    dst.z = vz + qw * tz + (qx * ty - qy * tx)
+}
+
+// Zero-tuple basis transforms writing directly to dst.
+@inline(always)
+@thread_safe
+fn basis_to_world_to(
+    lx: f32, ly: f32, lz: f32,
+    ox: f32, oy: f32, oz: f32,
+    ax0: f32, ay0: f32, az0: f32,
+    ax1: f32, ay1: f32, az1: f32,
+    ax2: f32, ay2: f32, az2: f32,
+    dst: &mut Vec3,
+) {
+    dst.x = ox + ax0 * lx + ax1 * ly + ax2 * lz
+    dst.y = oy + ay0 * lx + ay1 * ly + ay2 * lz
+    dst.z = oz + az0 * lx + az1 * ly + az2 * lz
+}
+
+@inline(always)
+@thread_safe
+fn basis_to_local_to(
+    wx: f32, wy: f32, wz: f32,
+    ox: f32, oy: f32, oz: f32,
+    ax0: f32, ay0: f32, az0: f32,
+    ax1: f32, ay1: f32, az1: f32,
+    ax2: f32, ay2: f32, az2: f32,
+    dst: &mut Vec3,
+) {
+    dx := wx - ox; dy := wy - oy; dz := wz - oz
+    dst.x = dot3(dx, dy, dz, ax0, ay0, az0)
+    dst.y = dot3(dx, dy, dz, ax1, ay1, az1)
+    dst.z = dot3(dx, dy, dz, ax2, ay2, az2)
+}
+
+@inline(always)
+@thread_safe
+fn safe_unit3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    lsq := len_sq3(x, y, z)
+    if lsq > f32(1.0e-12) && is_fin(lsq) {
+        inv := f32(1.0) / lsq.sqrt()
+        return (x * inv, y * inv, z * inv)
+    }
+    (f32(0.0), f32(1.0), f32(0.0))
+}
+
+@inline(always)
+@thread_safe
+fn safe_perp3(ax: f32, ay: f32, az: f32) -> (f32, f32, f32) {
+    abx := ax.abs(); aby := ay.abs(); abz := az.abs()
+    if abx <= aby && abx <= abz {
+        safe_unit3(f32(0.0), -az, ay)
+    } else if aby <= abz {
+        safe_unit3(az, f32(0.0), -ax)
+    } else {
+        safe_unit3(-ay, ax, f32(0.0))
+    }
+}
+
+@inline(always)
+@thread_safe
+fn world_plane4(shape: &Shape, xf: &Transform) -> (f32, f32, f32, f32, bool) {
+    qa: [F32x4; 1] = [xf.rot.to_f32x4()]
+    pu := qa.as_ptr().cast<u32>()
+    if unsafe { pu.read().bit_or(pu.add(usize(1)).read()).bit_or(pu.add(usize(2)).read()).bit_and(u32(0x7fff_ffff)) == u32(0) } {
+        nx := shape.normal.x; ny := shape.normal.y; nz := shape.normal.z
+        d := shape.plane_d + dot3(nx, ny, nz, xf.pos.x, xf.pos.y, xf.pos.z)
+        return (nx, ny, nz, d, true)
+    }
+    p := qa.as_ptr().cast<f32>()
+    qx := unsafe { p.read() }
+    qy := unsafe { p.add(usize(1)).read() }
+    qz := unsafe { p.add(usize(2)).read() }
+    qw := unsafe { p.add(usize(3)).read() }
+    (rx, ry, rz) := qrot(qx, qy, qz, qw, shape.normal.x, shape.normal.y, shape.normal.z)
+    lsq := len_sq3(rx, ry, rz)
+    (nx, ny, nz) := if (lsq - f32(1.0)).abs() < f32(1.0e-4) {
+        (rx, ry, rz)
+    } else {
+        safe_unit3(rx, ry, rz)
+    }
+    d := shape.plane_d + dot3(nx, ny, nz, xf.pos.x, xf.pos.y, xf.pos.z)
+    (nx, ny, nz, d, false)
+}
+
+@inline(always)
+@thread_safe
+fn clear_manifold(out: &mut ContactManifold) {
+    out.count = u32(0)
+    out.flags = u32(0)
+}
+
+// Write normal + Erin Catto orthonormal tangent basis directly into manifold (zero sret).
+// Skips sqrt/div on exact vertical ±Y normals (planes & flat stacked boxes).
+@inline(always)
+@thread_safe
+fn set_manifold_basis(out: &mut ContactManifold, nx: f32, ny: f32, nz: f32) {
+    out.normal.x = nx; out.normal.y = ny; out.normal.z = nz
+    if nx == f32(0.0) && nz == f32(0.0) && ny.abs() > f32(0.9999) {
+        out.tangent1.x = f32(0.0); out.tangent1.y = f32(0.0); out.tangent1.z = -ny
+        out.tangent2.x = -(ny * ny); out.tangent2.y = f32(0.0); out.tangent2.z = f32(0.0)
+        return
+    }
+    mut t1x := f32(0.0)
+    mut t1y := f32(0.0)
+    mut t1z := f32(0.0)
+    if nx.abs() >= f32(0.57735027) {
+        lsq := ny * ny + nx * nx
+        if lsq > f32(0.0) {
+            inv := f32(1.0) / lsq.sqrt()
+            t1x = ny * inv; t1y = -nx * inv
+        }
+    } else {
+        lsq := nz * nz + ny * ny
+        if lsq > f32(0.0) {
+            inv := f32(1.0) / lsq.sqrt()
+            t1y = nz * inv; t1z = -ny * inv
+        }
+    }
+    out.tangent1.x = t1x; out.tangent1.y = t1y; out.tangent1.z = t1z
+    out.tangent2.x = ny * t1z - nz * t1y
+    out.tangent2.y = nz * t1x - nx * t1z
+    out.tangent2.z = nx * t1y - ny * t1x
+}
+
+// Write a single contact point straight into slot `idx` (single bounds check + offset calc).
+@inline(always)
+@thread_safe
+fn write_contact(
+    out: &mut ContactManifold,
+    idx: usize,
+    wax: f32, way: f32, waz: f32,
+    wbx: f32, wby: f32, wbz: f32,
+    lax: f32, lay: f32, laz: f32,
+    lbx: f32, lby: f32, lbz: f32,
+    nx: f32, ny: f32, nz: f32,
+    pen: f32,
+    feat: u32,
+) {
+    cp := &mut out.points[idx]
+    cp.world_a.x = wax; cp.world_a.y = way; cp.world_a.z = waz
+    cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+    cp.local_a.x = lax; cp.local_a.y = lay; cp.local_a.z = laz
+    cp.local_b.x = lbx; cp.local_b.y = lby; cp.local_b.z = lbz
+    cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+    cp.penetration = pen
+    cp.feature_id = feat
+    cp.normal_impulse = f32(0.0)
+    cp.tangent1_impulse = f32(0.0)
+    cp.tangent2_impulse = f32(0.0)
+}
+
+// Fast in-place manifold flip (exact match with ContactManifold::flip; zero sqrt/div/80B temp copy).
+// For compute_tangent_basis(-n): t1(-n) = -t1(n) and t2(-n) = (-n) x (-t1(n)) = +t2(n).
+@inline(always)
+@thread_safe
+fn flip_manifold_fast(out: &mut ContactManifold) {
+    tmp_b := out.body_a
+    out.body_a = out.body_b
+    out.body_b = tmp_b
+    tmp_c := out.collider_a
+    out.collider_a = out.collider_b
+    out.collider_b = tmp_c
+    out.normal.x = -out.normal.x
+    out.normal.y = -out.normal.y
+    out.normal.z = -out.normal.z
+    out.tangent1.x = -out.tangent1.x
+    out.tangent1.y = -out.tangent1.y
+    out.tangent1.z = -out.tangent1.z
+    n := usize(out.count)
+    for i in 0..n {
+        cp := &mut out.points[i]
+        lx := cp.local_a.x; ly := cp.local_a.y; lz := cp.local_a.z
+        cp.local_a.x = cp.local_b.x; cp.local_a.y = cp.local_b.y; cp.local_a.z = cp.local_b.z
+        cp.local_b.x = lx; cp.local_b.y = ly; cp.local_b.z = lz
+        wx := cp.world_a.x; wy := cp.world_a.y; wz := cp.world_a.z
+        cp.world_a.x = cp.world_b.x; cp.world_a.y = cp.world_b.y; cp.world_a.z = cp.world_b.z
+        cp.world_b.x = wx; cp.world_b.y = wy; cp.world_b.z = wz
+        cp.normal.x = -cp.normal.x; cp.normal.y = -cp.normal.y; cp.normal.z = -cp.normal.z
+        cp.tangent1_impulse = -cp.tangent1_impulse
+        cp.tangent2_impulse = -cp.tangent2_impulse
+    }
+}
+
+@inline(always)
+@thread_safe
+fn finalize_speculative_flag(out: &mut ContactManifold) {
+    n := usize(out.count)
+    if n == usize(0) { return }
+    mut max_pen := out.points[0].penetration
+    for i in 1..n {
+        p := out.points[i].penetration
+        if p > max_pen { max_pen = p }
+    }
+    if max_pen < f32(0.0) {
+        out.flags = out.flags.bit_or(MANIFOLD_FLAG_SPECULATIVE)
+    }
+}
+
+@inline(always)
+@thread_safe
+fn pick_comp3(x: f32, y: f32, z: f32, idx: i32) -> f32 {
+    if idx == 0 { return x }
+    if idx == 1 { return y }
+    z
+}
+
+@inline(always)
+@thread_safe
+fn pick_axis9(
+    a0x: f32, a0y: f32, a0z: f32,
+    a1x: f32, a1y: f32, a1z: f32,
+    a2x: f32, a2y: f32, a2z: f32,
+    idx: i32,
+) -> (f32, f32, f32) {
+    if idx == 0 { return (a0x, a0y, a0z) }
+    if idx == 1 { return (a1x, a1y, a1z) }
+    (a2x, a2y, a2z)
+}
+
+@inline(always)
+@thread_safe
+fn basis_to_world(
+    lx: f32, ly: f32, lz: f32,
+    ox: f32, oy: f32, oz: f32,
+    ax0: f32, ay0: f32, az0: f32,
+    ax1: f32, ay1: f32, az1: f32,
+    ax2: f32, ay2: f32, az2: f32,
+) -> (f32, f32, f32) {
+    (
+        ox + ax0 * lx + ax1 * ly + ax2 * lz,
+        oy + ay0 * lx + ay1 * ly + ay2 * lz,
+        oz + az0 * lx + az1 * ly + az2 * lz,
+    )
+}
+
+@inline(always)
+@thread_safe
+fn basis_dir_to_world(
+    lx: f32, ly: f32, lz: f32,
+    ax0: f32, ay0: f32, az0: f32,
+    ax1: f32, ay1: f32, az1: f32,
+    ax2: f32, ay2: f32, az2: f32,
+) -> (f32, f32, f32) {
+    (
+        ax0 * lx + ax1 * ly + ax2 * lz,
+        ay0 * lx + ay1 * ly + ay2 * lz,
+        az0 * lx + az1 * ly + az2 * lz,
+    )
+}
+
+// Ericson RTCD Section 5.1.9: closest points between segments [p1, q1] and [p2, q2].
+@inline(always)
+@thread_safe
+fn closest_seg_seg_f32(
+    p1x: f32, p1y: f32, p1z: f32,
+    q1x: f32, q1y: f32, q1z: f32,
+    p2x: f32, p2y: f32, p2z: f32,
+    q2x: f32, q2y: f32, q2z: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    d1x := q1x - p1x; d1y := q1y - p1y; d1z := q1z - p1z
+    d2x := q2x - p2x; d2y := q2y - p2y; d2z := q2z - p2z
+    rx := p1x - p2x; ry := p1y - p2y; rz := p1z - p2z
+    a := len_sq3(d1x, d1y, d1z)
+    e := len_sq3(d2x, d2y, d2z)
+    f := dot3(d2x, d2y, d2z, rx, ry, rz)
+    eps := f32(1.0e-10)
+    zero := f32(0.0)
+    one := f32(1.0)
+
+    mut s := zero
+    mut t := zero
+    if a <= eps && e <= eps {
+        return (zero, zero, p1x, p1y, p1z, p2x, p2y, p2z)
+    }
+    if a <= eps {
+        s = zero
+        t = fclamp(f / e, zero, one)
+    } else {
+        c := dot3(d1x, d1y, d1z, rx, ry, rz)
+        if e <= eps {
+            t = zero
+            s = fclamp(-c / a, zero, one)
+        } else {
+            b := dot3(d1x, d1y, d1z, d2x, d2y, d2z)
+            denom := a * e - b * b
+            s = if denom > eps * a * e {
+                fclamp((b * f - c * e) / denom, zero, one)
+            } else {
+                zero
+            }
+            t = (b * s + f) / e
+            if t < zero {
+                t = zero
+                s = fclamp(-c / a, zero, one)
+            } else if t > one {
+                t = one
+                s = fclamp((b - c) / a, zero, one)
+            }
+        }
+    }
+    (
+        s, t,
+        p1x + d1x * s, p1y + d1y * s, p1z + d1z * s,
+        p2x + d2x * t, p2y + d2y * t, p2z + d2z * t,
+    )
+}
+
+// ---- 1. Sphere - Sphere ----
+
+@inline(always)
+@thread_safe
+pub fn collide_sphere_sphere(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut r_b := shape_b.radius
+    mut max_sep := spec_dist
+    if r_a < zero || r_b < zero || max_sep < zero {
+        r_a = fmax0(r_a); r_b = fmax0(r_b); max_sep = fmax0(max_sep)
+    }
+    r_sum := r_a + r_b
+    max_dist := r_sum + max_sep
+
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    dx := pbx - pax; dy := pby - pay; dz := pbz - paz
+    dist_sq := len_sq3(dx, dy, dz)
+    if !is_fin(dist_sq) || dist_sq > max_dist * max_dist {
+        return false
+    }
+
+    mut dist := zero
+    mut nx := zero; mut ny := f32(1.0); mut nz := zero
+    if dist_sq > f32(1.0e-12) {
+        dist = dist_sq.sqrt()
+        inv := f32(1.0) / dist
+        nx = dx * inv; ny = dy * inv; nz = dz * inv
+    }
+
+    pen := r_sum - dist
+    nax := nx * r_a; nay := ny * r_a; naz := nz * r_a
+    nbx := -nx * r_b; nby := -ny * r_b; nbz := -nz * r_b
+
+    set_manifold_basis(out, nx, ny, nz)
+    cp := &mut out.points[0]
+    cp.world_a.x = pax + nax; cp.world_a.y = pay + nay; cp.world_a.z = paz + naz
+    cp.world_b.x = pbx + nbx; cp.world_b.y = pby + nby; cp.world_b.z = pbz + nbz
+    qinv_rot_to(&xf_a.rot, nax, nay, naz, &mut cp.local_a)
+    qinv_rot_to(&xf_b.rot, nbx, nby, nbz, &mut cp.local_b)
+    cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+    cp.penetration = pen
+    cp.feature_id = FEAT_SPHERE_SPHERE
+    cp.normal_impulse = zero
+    cp.tangent1_impulse = zero
+    cp.tangent2_impulse = zero
+    out.count = u32(1)
+    if pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+// ---- 2. Sphere - Plane ----
+
+@inline(always)
+@thread_safe
+pub fn collide_sphere_plane(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut max_sep := spec_dist
+    if r_a < zero || max_sep < zero { r_a = fmax0(r_a); max_sep = fmax0(max_sep) }
+    (pnx, pny, pnz, pd, plane_id_rot) := world_plane4(shape_b, xf_b)
+
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    dist := dot3(pnx, pny, pnz, pax, pay, paz) - pd
+    pen := r_a - dist
+    if !is_fin(pen) || pen < -max_sep {
+        return false
+    }
+
+    nx := -pnx; ny := -pny; nz := -pnz
+    nax := nx * r_a; nay := ny * r_a; naz := nz * r_a
+    wbx := pax + nx * dist; wby := pay + ny * dist; wbz := paz + nz * dist
+
+    set_manifold_basis(out, nx, ny, nz)
+    cp := &mut out.points[0]
+    cp.world_a.x = pax + nax; cp.world_a.y = pay + nay; cp.world_a.z = paz + naz
+    cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+    qinv_rot_to(&xf_a.rot, nax, nay, naz, &mut cp.local_a)
+    if plane_id_rot {
+        cp.local_b.x = wbx - xf_b.pos.x; cp.local_b.y = wby - xf_b.pos.y; cp.local_b.z = wbz - xf_b.pos.z
+    } else {
+        qinv_rot_to(&xf_b.rot, wbx - xf_b.pos.x, wby - xf_b.pos.y, wbz - xf_b.pos.z, &mut cp.local_b)
+    }
+    cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+    cp.penetration = pen
+    cp.feature_id = FEAT_SPHERE_PLANE
+    cp.normal_impulse = zero
+    cp.tangent1_impulse = zero
+    cp.tangent2_impulse = zero
+    out.count = u32(1)
+    if pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+// ---- 3. Sphere - Box ----
+
+// Cold path when sphere center is inside (or on surface of) box B.
+fn collide_sphere_box_inside(
+    out: &mut ContactManifold,
+    r_a: f32,
+    hx: f32, hy: f32, hz: f32,
+    pax: f32, pay: f32, paz: f32,
+    pbx: f32, pby: f32, pbz: f32,
+    lx: f32, ly: f32, lz: f32,
+    b0x: f32, b0y: f32, b0z: f32,
+    b1x: f32, b1y: f32, b1z: f32,
+    b2x: f32, b2y: f32, b2z: f32,
+    rot_a: &Quat,
+) -> bool {
+    px := hx - lx.abs()
+    py := hy - ly.abs()
+    pz := hz - lz.abs()
+    mut dist_face := px
+    mut sbx := if lx >= f32(0.0) { hx } else { -hx }
+    mut sby := ly
+    mut sbz := lz
+    mut lnx := if lx >= f32(0.0) { f32(-1.0) } else { f32(1.0) }
+    mut lny := f32(0.0)
+    mut lnz := f32(0.0)
+    mut face_id := if lx >= f32(0.0) { u32(0) } else { u32(1) }
+
+    if py < dist_face {
+        dist_face = py
+        sbx = lx; sby = if ly >= f32(0.0) { hy } else { -hy }; sbz = lz
+        lnx = f32(0.0); lny = if ly >= f32(0.0) { f32(-1.0) } else { f32(1.0) }; lnz = f32(0.0)
+        face_id = if ly >= f32(0.0) { u32(2) } else { u32(3) }
+    }
+    if pz < dist_face {
+        dist_face = pz
+        sbx = lx; sby = ly; sbz = if lz >= f32(0.0) { hz } else { -hz }
+        lnx = f32(0.0); lny = f32(0.0); lnz = if lz >= f32(0.0) { f32(-1.0) } else { f32(1.0) }
+        face_id = if lz >= f32(0.0) { u32(4) } else { u32(5) }
+    }
+
+    (wnx, wny, wnz) := basis_dir_to_world(lnx, lny, lnz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z)
+    pen := r_a + dist_face
+    set_manifold_basis(out, wnx, wny, wnz)
+    cp := &mut out.points[0]
+    nax := wnx * r_a; nay := wny * r_a; naz := wnz * r_a
+    cp.world_a.x = pax + nax; cp.world_a.y = pay + nay; cp.world_a.z = paz + naz
+    basis_to_world_to(sbx, sby, sbz, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_b)
+    qinv_rot_to(rot_a, nax, nay, naz, &mut cp.local_a)
+    cp.local_b.x = sbx; cp.local_b.y = sby; cp.local_b.z = sbz
+    cp.normal.x = wnx; cp.normal.y = wny; cp.normal.z = wnz
+    cp.penetration = pen
+    cp.feature_id = FEAT_SPHERE_BOX_IN.bit_or(face_id)
+    cp.normal_impulse = f32(0.0)
+    cp.tangent1_impulse = f32(0.0)
+    cp.tangent2_impulse = f32(0.0)
+    out.count = u32(1)
+    true
+}
+
+@inline(always)
+@thread_safe
+pub fn collide_sphere_box(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut max_sep := spec_dist
+    mut hx := shape_b.half_extents.x
+    mut hy := shape_b.half_extents.y
+    mut hz := shape_b.half_extents.z
+    if r_a < zero || max_sep < zero || hx < zero || hy < zero || hz < zero {
+        r_a = fmax0(r_a); max_sep = fmax0(max_sep)
+        hx = fmax0(hx); hy = fmax0(hy); hz = fmax0(hz)
+    }
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    rx := pax - pbx; ry := pay - pby; rz := paz - pbz
+    // Fast zero-sqrt bounding-sphere reject before quaternion-to-basis math.
+    rs := r_a + max_sep
+    if len_sq3(rx, ry, rz) > f32(2.0) * (rs * rs + len_sq3(hx, hy, hz)) {
+        return false
+    }
+    (b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z) := quat_basis9(&xf_b.rot)
+    lx := dot3(rx, ry, rz, b0x, b0y, b0z)
+    ly := dot3(rx, ry, rz, b1x, b1y, b1z)
+    lz := dot3(rx, ry, rz, b2x, b2y, b2z)
+
+    cx := fclamp(lx, -hx, hx)
+    cy := fclamp(ly, -hy, hy)
+    cz := fclamp(lz, -hz, hz)
+    dx := lx - cx; dy := ly - cy; dz := lz - cz
+    dist_sq := len_sq3(dx, dy, dz)
+    if !is_fin(dist_sq) { return false }
+
+    if dist_sq > f32(1.0e-12) {
+        if dist_sq > rs * rs { return false }
+        dist := dist_sq.sqrt()
+        inv_d := f32(1.0) / dist
+        lnx := -dx * inv_d; lny := -dy * inv_d; lnz := -dz * inv_d
+        (wnx, wny, wnz) := basis_dir_to_world(lnx, lny, lnz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z)
+        pen := r_a - dist
+        sx := if dx < zero { u32(1) } else if dx > zero { u32(2) } else { u32(0) }
+        sy := if dy < zero { u32(1) } else if dy > zero { u32(2) } else { u32(0) }
+        sz := if dz < zero { u32(1) } else if dz > zero { u32(2) } else { u32(0) }
+        feat := FEAT_SPHERE_BOX_OUT.bit_or(sx + sy * u32(3) + sz * u32(9))
+
+        set_manifold_basis(out, wnx, wny, wnz)
+        cp := &mut out.points[0]
+        nax := wnx * r_a; nay := wny * r_a; naz := wnz * r_a
+        cp.world_a.x = pax + nax; cp.world_a.y = pay + nay; cp.world_a.z = paz + naz
+        basis_to_world_to(cx, cy, cz, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_b)
+        qinv_rot_to(&xf_a.rot, nax, nay, naz, &mut cp.local_a)
+        cp.local_b.x = cx; cp.local_b.y = cy; cp.local_b.z = cz
+        cp.normal.x = wnx; cp.normal.y = wny; cp.normal.z = wnz
+        cp.penetration = pen
+        cp.feature_id = feat
+        cp.normal_impulse = zero
+        cp.tangent1_impulse = zero
+        cp.tangent2_impulse = zero
+        out.count = u32(1)
+        if pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+        return true
+    }
+
+    collide_sphere_box_inside(
+        out, r_a, hx, hy, hz, pax, pay, paz, pbx, pby, pbz, lx, ly, lz,
+        b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &xf_a.rot,
+    )
+}
+
+// ---- 4. Sphere - Capsule ----
+
+@inline(always)
+@thread_safe
+pub fn collide_sphere_capsule(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut r_b := shape_b.radius
+    mut hh_b := shape_b.half_height
+    mut max_sep := spec_dist
+    if r_a < zero || r_b < zero || hh_b < zero || max_sep < zero {
+        r_a = fmax0(r_a); r_b = fmax0(r_b); hh_b = fmax0(hh_b); max_sep = fmax0(max_sep)
+    }
+    r_sum := r_a + r_b
+    max_dist := r_sum + max_sep
+
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    rx := pax - pbx; ry := pay - pby; rz := paz - pbz
+    bound := max_dist + hh_b
+    if len_sq3(rx, ry, rz) > bound * bound {
+        return false
+    }
+
+    // Load capsule quaternion once via [F32x4; 1] and project sphere center onto unit spine axis.
+    qb_arr: [F32x4; 1] = [xf_b.rot.to_f32x4()]
+    qbp := qb_arr.as_ptr().cast<f32>()
+    qbx := unsafe { qbp.read() }
+    qby := unsafe { qbp.add(usize(1)).read() }
+    qbz := unsafe { qbp.add(usize(2)).read() }
+    qbw := unsafe { qbp.add(usize(3)).read() }
+    (ubx, uby, ubz) := quat_axis_y_xyzw(qbx, qby, qbz, qbw)
+
+    s := fclamp(dot3(rx, ry, rz, ubx, uby, ubz), -hh_b, hh_b)
+    cbx := pbx + ubx * s; cby := pby + uby * s; cbz := pbz + ubz * s
+    dx := cbx - pax; dy := cby - pay; dz := cbz - paz
+    dist_sq := len_sq3(dx, dy, dz)
+    if !is_fin(dist_sq) || dist_sq > max_dist * max_dist {
+        return false
+    }
+
+    mut dist := zero
+    mut nx := zero; mut ny := f32(1.0); mut nz := zero
+    if dist_sq > f32(1.0e-12) {
+        dist = dist_sq.sqrt()
+        inv := f32(1.0) / dist
+        nx = dx * inv; ny = dy * inv; nz = dz * inv
+    } else {
+        (pnx, pny, pnz) := safe_perp3(ubx, uby, ubz)
+        nx = pnx; ny = pny; nz = pnz
+    }
+
+    pen := r_sum - dist
+    nax := nx * r_a; nay := ny * r_a; naz := nz * r_a
+    nbx := -nx * r_b; nby := -ny * r_b; nbz := -nz * r_b
+    sub_feat := if s <= -hh_b { u32(0) } else if s >= hh_b { u32(1) } else { u32(2) }
+
+    set_manifold_basis(out, nx, ny, nz)
+    cp := &mut out.points[0]
+    cp.world_a.x = pax + nax; cp.world_a.y = pay + nay; cp.world_a.z = paz + naz
+    cp.world_b.x = cbx + nbx; cp.world_b.y = cby + nby; cp.world_b.z = cbz + nbz
+    qinv_rot_to(&xf_a.rot, nax, nay, naz, &mut cp.local_a)
+    qinv_rot_xyzw_add_y_to(qbx, qby, qbz, qbw, nbx, nby, nbz, s, &mut cp.local_b)
+    cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+    cp.penetration = pen
+    cp.feature_id = FEAT_SPHERE_CAPSULE.bit_or(sub_feat)
+    cp.normal_impulse = zero
+    cp.tangent1_impulse = zero
+    cp.tangent2_impulse = zero
+    out.count = u32(1)
+    if pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+// ---- 5. Capsule - Plane ----
+
+@inline(always)
+@thread_safe
+pub fn collide_capsule_plane(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut hh_a := shape_a.half_height
+    mut max_sep := spec_dist
+    if r_a < zero || hh_a < zero || max_sep < zero {
+        r_a = fmax0(r_a); hh_a = fmax0(hh_a); max_sep = fmax0(max_sep)
+    }
+    (pnx, pny, pnz, pd, plane_id_rot) := world_plane4(shape_b, xf_b)
+
+    qa_arr: [F32x4; 1] = [xf_a.rot.to_f32x4()]
+    qap := qa_arr.as_ptr().cast<f32>()
+    qax := unsafe { qap.read() }
+    qay := unsafe { qap.add(usize(1)).read() }
+    qaz := unsafe { qap.add(usize(2)).read() }
+    qaw := unsafe { qap.add(usize(3)).read() }
+    (uax, uay, uaz) := quat_axis_y_xyzw(qax, qay, qaz, qaw)
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    ox := uax * hh_a; oy := uay * hh_a; oz := uaz * hh_a
+    p0x := pax - ox; p0y := pay - oy; p0z := paz - oz
+    p1x := pax + ox; p1y := pay + oy; p1z := paz + oz
+
+    d0 := dot3(pnx, pny, pnz, p0x, p0y, p0z) - pd
+    d1 := dot3(pnx, pny, pnz, p1x, p1y, p1z) - pd
+    pen0 := r_a - d0
+    pen1 := r_a - d1
+    if !is_fin(pen0) || !is_fin(pen1) { return false }
+    if pen0 < -max_sep && pen1 < -max_sep { return false }
+
+    nx := -pnx; ny := -pny; nz := -pnz
+    nax := nx * r_a; nay := ny * r_a; naz := nz * r_a
+    (qbx, qby, qbz, qbw) := if plane_id_rot { (zero, zero, zero, f32(1.0)) } else { quat_xyzw(&xf_b.rot) }
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+
+    set_manifold_basis(out, nx, ny, nz)
+    mut count := usize(0)
+    if pen0 >= -max_sep {
+        wbx := p0x + nx * d0; wby := p0y + ny * d0; wbz := p0z + nz * d0
+        cp := &mut out.points[count]
+        cp.world_a.x = p0x + nax; cp.world_a.y = p0y + nay; cp.world_a.z = p0z + naz
+        cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+        qinv_rot_xyzw_add_y_to(qax, qay, qaz, qaw, nax, nay, naz, -hh_a, &mut cp.local_a)
+        if plane_id_rot {
+            cp.local_b.x = wbx - pbx; cp.local_b.y = wby - pby; cp.local_b.z = wbz - pbz
+        } else {
+            qinv_rot_xyzw_to(qbx, qby, qbz, qbw, wbx - pbx, wby - pby, wbz - pbz, &mut cp.local_b)
+        }
+        cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+        cp.penetration = pen0
+        cp.feature_id = FEAT_CAPSULE_PLANE
+        cp.normal_impulse = zero
+        cp.tangent1_impulse = zero
+        cp.tangent2_impulse = zero
+        count = count + usize(1)
+    }
+    if hh_a > zero && pen1 >= -max_sep {
+        wbx := p1x + nx * d1; wby := p1y + ny * d1; wbz := p1z + nz * d1
+        cp := &mut out.points[count]
+        cp.world_a.x = p1x + nax; cp.world_a.y = p1y + nay; cp.world_a.z = p1z + naz
+        cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+        qinv_rot_xyzw_add_y_to(qax, qay, qaz, qaw, nax, nay, naz, hh_a, &mut cp.local_a)
+        if plane_id_rot {
+            cp.local_b.x = wbx - pbx; cp.local_b.y = wby - pby; cp.local_b.z = wbz - pbz
+        } else {
+            qinv_rot_xyzw_to(qbx, qby, qbz, qbw, wbx - pbx, wby - pby, wbz - pbz, &mut cp.local_b)
+        }
+        cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+        cp.penetration = pen1
+        cp.feature_id = FEAT_CAPSULE_PLANE.bit_or(u32(1))
+        cp.normal_impulse = zero
+        cp.tangent1_impulse = zero
+        cp.tangent2_impulse = zero
+        count = count + usize(1)
+    }
+    out.count = u32(count)
+    finalize_speculative_flag(out)
+    count > usize(0)
+}
+
+// ---- 6. Capsule - Capsule ----
+
+// Cold path for parallel overlapping capsules (2 contacts spanning overlap interval).
+fn collide_capsule_capsule_parallel(
+    out: &mut ContactManifold,
+    r_a: f32, hh_a: f32, r_b: f32, max_sep: f32,
+    pax: f32, pay: f32, paz: f32,
+    pbx: f32, pby: f32, pbz: f32,
+    qax: f32, qay: f32, qaz: f32, qaw: f32,
+    qbx: f32, qby: f32, qbz: f32, qbw: f32,
+    uax: f32, uay: f32, uaz: f32,
+    p1x: f32, p1y: f32, p1z: f32,
+    p2x: f32, p2y: f32, p2z: f32,
+    q2x: f32, q2y: f32, q2z: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> bool {
+    r_sum := r_a + r_b
+    len_a := hh_a + hh_a
+    tb0 := dot3(p2x - p1x, p2y - p1y, p2z - p1z, uax, uay, uaz)
+    tb1 := dot3(q2x - p1x, q2y - p1y, q2z - p1z, uax, uay, uaz)
+    ov0 := fmax(f32(0.0), fmin(tb0, tb1))
+    ov1 := fmin(len_a, fmax(tb0, tb1))
+    if ov1 - ov0 <= f32(1.0e-3) { return false }
+
+    d2x := q2x - p2x; d2y := q2y - p2y; d2z := q2z - p2z
+    e := len_sq3(d2x, d2y, d2z)
+    inv_e := if e > f32(1.0e-12) { f32(1.0) / e } else { f32(0.0) }
+    mut count := usize(0)
+
+    pa0x := p1x + uax * ov0; pa0y := p1y + uay * ov0; pa0z := p1z + uaz * ov0
+    u0 := fclamp(dot3(pa0x - p2x, pa0y - p2y, pa0z - p2z, d2x, d2y, d2z) * inv_e, f32(0.0), f32(1.0))
+    pb0x := p2x + d2x * u0; pb0y := p2y + d2y * u0; pb0z := p2z + d2z * u0
+    pen0 := r_sum - dot3(pb0x - pa0x, pb0y - pa0y, pb0z - pa0z, nx, ny, nz)
+    if pen0 >= -max_sep {
+        wa0x := pa0x + nx * r_a; wa0y := pa0y + ny * r_a; wa0z := pa0z + nz * r_a
+        wb0x := pb0x - nx * r_b; wb0y := pb0y - ny * r_b; wb0z := pb0z - nz * r_b
+        (la0x, la0y, la0z) := qinv_rot(qax, qay, qaz, qaw, wa0x - pax, wa0y - pay, wa0z - paz)
+        (lb0x, lb0y, lb0z) := qinv_rot(qbx, qby, qbz, qbw, wb0x - pbx, wb0y - pby, wb0z - pbz)
+        write_contact(out, count, wa0x, wa0y, wa0z, wb0x, wb0y, wb0z, la0x, la0y, la0z, lb0x, lb0y, lb0z, nx, ny, nz, pen0, FEAT_CAPSULE_CAPSULE.bit_or(u32(0x10)))
+        count = count + usize(1)
+    }
+
+    pa1x := p1x + uax * ov1; pa1y := p1y + uay * ov1; pa1z := p1z + uaz * ov1
+    u1 := fclamp(dot3(pa1x - p2x, pa1y - p2y, pa1z - p2z, d2x, d2y, d2z) * inv_e, f32(0.0), f32(1.0))
+    pb1x := p2x + d2x * u1; pb1y := p2y + d2y * u1; pb1z := p2z + d2z * u1
+    pen1 := r_sum - dot3(pb1x - pa1x, pb1y - pa1y, pb1z - pa1z, nx, ny, nz)
+    if pen1 >= -max_sep {
+        wa1x := pa1x + nx * r_a; wa1y := pa1y + ny * r_a; wa1z := pa1z + nz * r_a
+        wb1x := pb1x - nx * r_b; wb1y := pb1y - ny * r_b; wb1z := pb1z - nz * r_b
+        (la1x, la1y, la1z) := qinv_rot(qax, qay, qaz, qaw, wa1x - pax, wa1y - pay, wa1z - paz)
+        (lb1x, lb1y, lb1z) := qinv_rot(qbx, qby, qbz, qbw, wb1x - pbx, wb1y - pby, wb1z - pbz)
+        write_contact(out, count, wa1x, wa1y, wa1z, wb1x, wb1y, wb1z, la1x, la1y, la1z, lb1x, lb1y, lb1z, nx, ny, nz, pen1, FEAT_CAPSULE_CAPSULE.bit_or(u32(0x11)))
+        count = count + usize(1)
+    }
+
+    if count > usize(0) {
+        out.count = u32(count)
+        finalize_speculative_flag(out)
+        return true
+    }
+    false
+}
+
+@inline(always)
+@thread_safe
+pub fn collide_capsule_capsule(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut hh_a := shape_a.half_height
+    mut r_b := shape_b.radius
+    mut hh_b := shape_b.half_height
+    mut max_sep := spec_dist
+    if r_a < zero || hh_a < zero || r_b < zero || hh_b < zero || max_sep < zero {
+        r_a = fmax0(r_a); hh_a = fmax0(hh_a); r_b = fmax0(r_b); hh_b = fmax0(hh_b); max_sep = fmax0(max_sep)
+    }
+    r_sum := r_a + r_b
+    max_dist := r_sum + max_sep
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    // Fast bounding-sphere reject before quaternion reads.
+    bound := max_dist + hh_a + hh_b
+    if len_sq3(pbx - pax, pby - pay, pbz - paz) > bound * bound {
+        return false
+    }
+
+    (qax, qay, qaz, qaw) := quat_xyzw(&xf_a.rot)
+    (qbx, qby, qbz, qbw) := quat_xyzw(&xf_b.rot)
+    (uax, uay, uaz) := quat_axis_y_xyzw(qax, qay, qaz, qaw)
+    (ubx, uby, ubz) := quat_axis_y_xyzw(qbx, qby, qbz, qbw)
+
+    p1x := pax - uax * hh_a; p1y := pay - uay * hh_a; p1z := paz - uaz * hh_a
+    q1x := pax + uax * hh_a; q1y := pay + uay * hh_a; q1z := paz + uaz * hh_a
+    p2x := pbx - ubx * hh_b; p2y := pby - uby * hh_b; p2z := pbz - ubz * hh_b
+    q2x := pbx + ubx * hh_b; q2y := pby + uby * hh_b; q2z := pbz + ubz * hh_b
+
+    (s, t, c1x, c1y, c1z, c2x, c2y, c2z) := closest_seg_seg_f32(
+        p1x, p1y, p1z, q1x, q1y, q1z,
+        p2x, p2y, p2z, q2x, q2y, q2z,
+    )
+    dx := c2x - c1x; dy := c2y - c1y; dz := c2z - c1z
+    dist_sq := len_sq3(dx, dy, dz)
+    if !is_fin(dist_sq) || dist_sq > max_dist * max_dist {
+        return false
+    }
+
+    mut dist := zero
+    mut nx := zero; mut ny := f32(1.0); mut nz := zero
+    if dist_sq > f32(1.0e-12) {
+        dist = dist_sq.sqrt()
+        inv := f32(1.0) / dist
+        nx = dx * inv; ny = dy * inv; nz = dz * inv
+    } else {
+        cx := uay * ubz - uaz * uby
+        cy := uaz * ubx - uax * ubz
+        cz := uax * uby - uay * ubx
+        csq := len_sq3(cx, cy, cz)
+        if csq > f32(1.0e-10) {
+            inv := f32(1.0) / csq.sqrt()
+            nx = cx * inv; ny = cy * inv; nz = cz * inv
+        } else if hh_a > zero {
+            (px, py, pz) := safe_perp3(uax, uay, uaz)
+            nx = px; ny = py; nz = pz
+        } else if hh_b > zero {
+            (px, py, pz) := safe_perp3(ubx, uby, ubz)
+            nx = px; ny = py; nz = pz
+        }
+    }
+
+    set_manifold_basis(out, nx, ny, nz)
+
+    // Parallel non-degenerate capsules: outlined cold 2-contact path.
+    if hh_a > zero && hh_b > zero && dot3(uax, uay, uaz, ubx, uby, ubz).abs() > f32(0.999) {
+        if collide_capsule_capsule_parallel(
+            out, r_a, hh_a, r_b, max_sep,
+            pax, pay, paz, pbx, pby, pbz,
+            qax, qay, qaz, qaw, qbx, qby, qbz, qbw,
+            uax, uay, uaz, p1x, p1y, p1z, p2x, p2y, p2z, q2x, q2y, q2z,
+            nx, ny, nz,
+        ) {
+            return true
+        }
+    }
+
+    pen := r_sum - dist
+    wax := c1x + nx * r_a; way := c1y + ny * r_a; waz := c1z + nz * r_a
+    wbx := c2x - nx * r_b; wby := c2y - ny * r_b; wbz := c2z - nz * r_b
+    sa := if s <= zero { u32(0) } else if s >= f32(1.0) { u32(1) } else { u32(2) }
+    tb := if t <= zero { u32(0) } else if t >= f32(1.0) { u32(1) } else { u32(2) }
+    feat := FEAT_CAPSULE_CAPSULE.bit_or(sa.bit_or(tb.shl(u32(2))))
+
+    cp := &mut out.points[0]
+    cp.world_a.x = wax; cp.world_a.y = way; cp.world_a.z = waz
+    cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+    qinv_rot_xyzw_to(qax, qay, qaz, qaw, wax - pax, way - pay, waz - paz, &mut cp.local_a)
+    qinv_rot_xyzw_to(qbx, qby, qbz, qbw, wbx - pbx, wby - pby, wbz - pbz, &mut cp.local_b)
+    cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+    cp.penetration = pen
+    cp.feature_id = feat
+    cp.normal_impulse = zero
+    cp.tangent1_impulse = zero
+    cp.tangent2_impulse = zero
+    out.count = u32(1)
+    if pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+// ---- 7. Capsule - Box ----
+
+@inline(always)
+@thread_safe
+fn seg_intersects_aabb(
+    p0x: f32, p0y: f32, p0z: f32,
+    dx: f32, dy: f32, dz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> bool {
+    mut tmin := f32(0.0)
+    mut tmax := f32(1.0)
+    eps := f32(1.0e-8)
+
+    if dx.abs() <= eps {
+        if p0x < -hx || p0x > hx { return false }
+    } else {
+        inv := f32(1.0) / dx
+        mut t0 := (-hx - p0x) * inv
+        mut t1 := (hx - p0x) * inv
+        if t0 > t1 { tmp := t0; t0 = t1; t1 = tmp }
+        if t0 > tmin { tmin = t0 }
+        if t1 < tmax { tmax = t1 }
+        if tmin > tmax { return false }
+    }
+    if dy.abs() <= eps {
+        if p0y < -hy || p0y > hy { return false }
+    } else {
+        inv := f32(1.0) / dy
+        mut t0 := (-hy - p0y) * inv
+        mut t1 := (hy - p0y) * inv
+        if t0 > t1 { tmp := t0; t0 = t1; t1 = tmp }
+        if t0 > tmin { tmin = t0 }
+        if t1 < tmax { tmax = t1 }
+        if tmin > tmax { return false }
+    }
+    if dz.abs() <= eps {
+        if p0z < -hz || p0z > hz { return false }
+    } else {
+        inv := f32(1.0) / dz
+        mut t0 := (-hz - p0z) * inv
+        mut t1 := (hz - p0z) * inv
+        if t0 > t1 { tmp := t0; t0 = t1; t1 = tmp }
+        if t0 > tmin { tmin = t0 }
+        if t1 < tmax { tmax = t1 }
+        if tmin > tmax { return false }
+    }
+    true
+}
+
+@inline(always)
+@thread_safe
+fn clip_seg_to_face(
+    p0x: f32, p0y: f32, p0z: f32,
+    dx: f32, dy: f32, dz: f32,
+    u_ax: i32, v_ax: i32,
+    hu: f32, hv: f32,
+) -> (bool, f32, f32) {
+    mut t0 := f32(0.0)
+    mut t1 := f32(1.0)
+    eps := f32(1.0e-8)
+
+    pu := pick_comp3(p0x, p0y, p0z, u_ax)
+    du := pick_comp3(dx, dy, dz, u_ax)
+    if du.abs() <= eps {
+        if pu < -hu || pu > hu { return (false, f32(0.0), f32(0.0)) }
+    } else {
+        inv := f32(1.0) / du
+        mut a := (-hu - pu) * inv
+        mut b := (hu - pu) * inv
+        if a > b { tmp := a; a = b; b = tmp }
+        if a > t0 { t0 = a }
+        if b < t1 { t1 = b }
+        if t0 > t1 { return (false, f32(0.0), f32(0.0)) }
+    }
+
+    pv := pick_comp3(p0x, p0y, p0z, v_ax)
+    dv := pick_comp3(dx, dy, dz, v_ax)
+    if dv.abs() <= eps {
+        if pv < -hv || pv > hv { return (false, f32(0.0), f32(0.0)) }
+    } else {
+        inv := f32(1.0) / dv
+        mut a := (-hv - pv) * inv
+        mut b := (hv - pv) * inv
+        if a > b { tmp := a; a = b; b = tmp }
+        if a > t0 { t0 = a }
+        if b < t1 { t1 = b }
+        if t0 > t1 { return (false, f32(0.0), f32(0.0)) }
+    }
+    (true, t0, t1)
+}
+
+// Exact closest point(s) between segment p0 + t*d (strictly outside) and AABB [-h, +h].
+@inline(always)
+@thread_safe
+fn closest_seg_aabb_outside_f32(
+    p0x: f32, p0y: f32, p0z: f32,
+    dx: f32, dy: f32, dz: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> (u32, f32, f32) {
+    mut ts: [f32; 8] = [f32(0.0), f32(1.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)]
+    mut nt := usize(2)
+    zero := f32(0.0)
+    one := f32(1.0)
+    eps := f32(1.0e-8)
+
+    if dx.abs() > eps {
+        inv := one / dx
+        tl := (-hx - p0x) * inv; th := (hx - p0x) * inv
+        if tl > zero && tl < one { ts[nt] = tl; nt = nt + usize(1) }
+        if th > zero && th < one { ts[nt] = th; nt = nt + usize(1) }
+    }
+    if dy.abs() > eps {
+        inv := one / dy
+        tl := (-hy - p0y) * inv; th := (hy - p0y) * inv
+        if tl > zero && tl < one { ts[nt] = tl; nt = nt + usize(1) }
+        if th > zero && th < one { ts[nt] = th; nt = nt + usize(1) }
+    }
+    if dz.abs() > eps {
+        inv := one / dz
+        tl := (-hz - p0z) * inv; th := (hz - p0z) * inv
+        if tl > zero && tl < one { ts[nt] = tl; nt = nt + usize(1) }
+        if th > zero && th < one { ts[nt] = th; nt = nt + usize(1) }
+    }
+
+    for i in 1..nt {
+        key := ts[i]
+        mut j := i
+        while j > usize(0) && ts[j - usize(1)] > key {
+            ts[j] = ts[j - usize(1)]
+            j = j - usize(1)
+        }
+        ts[j] = key
+    }
+
+    mut best_dsq := f32(3.4e38)
+    mut best_t0 := zero
+    mut best_t1 := zero
+    mut is_flat := false
+
+    for i in 0..(nt - usize(1)) {
+        ta := ts[i]
+        tb := ts[i + usize(1)]
+        if tb - ta <= f32(1.0e-7) { continue }
+        tm := (ta + tb) * f32(0.5)
+        pmx := dx.mul_add(tm, p0x); pmy := dy.mul_add(tm, p0y); pmz := dz.mul_add(tm, p0z)
+
+        mut num := zero
+        mut den := zero
+        if pmx < -hx { num = num - (p0x + hx) * dx; den = dx.mul_add(dx, den) }
+        else if pmx > hx { num = num - (p0x - hx) * dx; den = dx.mul_add(dx, den) }
+        if pmy < -hy { num = num - (p0y + hy) * dy; den = dy.mul_add(dy, den) }
+        else if pmy > hy { num = num - (p0y - hy) * dy; den = dy.mul_add(dy, den) }
+        if pmz < -hz { num = num - (p0z + hz) * dz; den = dz.mul_add(dz, den) }
+        else if pmz > hz { num = num - (p0z - hz) * dz; den = dz.mul_add(dz, den) }
+
+        if den <= f32(1.0e-10) {
+            pax := p0x + dx * ta; pay := p0y + dy * ta; paz := p0z + dz * ta
+            ex := pax - fclamp(pax, -hx, hx)
+            ey := pay - fclamp(pay, -hy, hy)
+            ez := paz - fclamp(paz, -hz, hz)
+            dsq := len_sq3(ex, ey, ez)
+            flat_here := (tb - ta) > f32(1.0e-3)
+            if flat_here {
+                return (u32(2), ta, tb)
+            }
+            if dsq < best_dsq - f32(1.0e-9) {
+                best_dsq = dsq; best_t0 = ta; best_t1 = tb
+                is_flat = false
+            }
+        } else {
+            // Convex f'(t) = den*t - num: strictly interior zero crossing is the unique global minimum.
+            // Right-endpoint tie (num ~= den*tb) continues so an adjacent flat plateau can win 2 contacts.
+            if num >= den * ta && num < den * tb - f32(1.0e-7) * den {
+                t_star := num / den
+                return (u32(1), t_star, t_star)
+            }
+            t_star := fclamp(num / den, ta, tb)
+            psx := p0x + dx * t_star; psy := p0y + dy * t_star; psz := p0z + dz * t_star
+            ex := psx - fclamp(psx, -hx, hx)
+            ey := psy - fclamp(psy, -hy, hy)
+            ez := psz - fclamp(psz, -hz, hz)
+            dsq := len_sq3(ex, ey, ez)
+            if dsq < best_dsq - f32(1.0e-9) {
+                best_dsq = dsq; best_t0 = t_star; best_t1 = t_star
+                is_flat = false
+            }
+        }
+    }
+
+    if best_dsq > f32(1.0e37) { return (u32(1), zero, zero) }
+    if is_flat { return (u32(2), best_t0, best_t1) }
+    (u32(1), best_t0, best_t0)
+}
+
+// Cold path for outside capsules whose minimum is interior or parallel-flat along a box face/edge.
+// Precomputed frame passed via single stack pointer ctx (x1):
+//   [0..8]=b0..b2, [9..12]=qa(x,y,z,w), [13..15]=c, [16..18]=u, [19..21]=p0, [22..24]=ds.
+// Zero redundant quat_basis9/dot3 and zero stack-arg ABI spills.
+fn collide_capsule_box_outside_general(
+    out: &mut ContactManifold,
+    ctx: *mut f32,
+    xf_a: &Transform,
+    xf_b: &Transform,
+    r_a: f32, hh_a: f32, max_sep: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> bool {
+    b0x := unsafe { ctx.read() }; b0y := unsafe { ctx.add(usize(1)).read() }; b0z := unsafe { ctx.add(usize(2)).read() }
+    b1x := unsafe { ctx.add(usize(3)).read() }; b1y := unsafe { ctx.add(usize(4)).read() }; b1z := unsafe { ctx.add(usize(5)).read() }
+    b2x := unsafe { ctx.add(usize(6)).read() }; b2y := unsafe { ctx.add(usize(7)).read() }; b2z := unsafe { ctx.add(usize(8)).read() }
+    qax := unsafe { ctx.add(usize(9)).read() }; qay := unsafe { ctx.add(usize(10)).read() }; qaz := unsafe { ctx.add(usize(11)).read() }; qaw := unsafe { ctx.add(usize(12)).read() }
+    p0x := unsafe { ctx.add(usize(19)).read() }; p0y := unsafe { ctx.add(usize(20)).read() }; p0z := unsafe { ctx.add(usize(21)).read() }
+    dsx := unsafe { ctx.add(usize(22)).read() }; dsy := unsafe { ctx.add(usize(23)).read() }; dsz := unsafe { ctx.add(usize(24)).read() }
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    max_dist := r_a + max_sep
+
+    (cnt, t0, t1) := closest_seg_aabb_outside_f32(p0x, p0y, p0z, dsx, dsy, dsz, hx, hy, hz)
+    ps0x := p0x + dsx * t0; ps0y := p0y + dsy * t0; ps0z := p0z + dsz * t0
+    pb0x := fclamp(ps0x, -hx, hx); pb0y := fclamp(ps0y, -hy, hy); pb0z := fclamp(ps0z, -hz, hz)
+    ex := pb0x - ps0x; ey := pb0y - ps0y; ez := pb0z - ps0z
+    dist_sq := len_sq3(ex, ey, ez)
+    if !is_fin(dist_sq) || dist_sq > max_dist * max_dist { return false }
+
+    zero := f32(0.0)
+    mut dist := zero
+    mut lnx := zero; mut lny := f32(1.0); mut lnz := zero
+    if dist_sq > f32(1.0e-12) {
+        dist = dist_sq.sqrt()
+        inv := f32(1.0) / dist
+        lnx = ex * inv; lny = ey * inv; lnz = ez * inv
+    } else {
+        px := hx - pb0x.abs(); py := hy - pb0y.abs(); pz := hz - pb0z.abs()
+        if px <= py && px <= pz {
+            lnx = if pb0x >= zero { f32(-1.0) } else { f32(1.0) }; lny = zero; lnz = zero
+        } else if py <= pz {
+            lnx = zero; lny = if pb0y >= zero { f32(-1.0) } else { f32(1.0) }; lnz = zero
+        } else {
+            lnx = zero; lny = zero; lnz = if pb0z >= zero { f32(-1.0) } else { f32(1.0) }
+        }
+    }
+
+    (wnx, wny, wnz) := basis_dir_to_world(lnx, lny, lnz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z)
+    set_manifold_basis(out, wnx, wny, wnz)
+
+    pen0 := r_a - dist
+    f0 := if t0 <= zero { u32(0) } else if t0 >= f32(1.0) { u32(1) } else { u32(2) }
+    cp0 := &mut out.points[0]
+    basis_to_world_to(ps0x + lnx * r_a, ps0y + lny * r_a, ps0z + lnz * r_a, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp0.world_a)
+    basis_to_world_to(pb0x, pb0y, pb0z, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp0.world_b)
+    qinv_rot_xyzw_to(qax, qay, qaz, qaw, cp0.world_a.x - pax, cp0.world_a.y - pay, cp0.world_a.z - paz, &mut cp0.local_a)
+    cp0.local_b.x = pb0x; cp0.local_b.y = pb0y; cp0.local_b.z = pb0z
+    cp0.normal.x = wnx; cp0.normal.y = wny; cp0.normal.z = wnz
+    cp0.penetration = pen0
+    cp0.feature_id = FEAT_CAPSULE_BOX_OUT.bit_or(f0)
+    cp0.normal_impulse = zero
+    cp0.tangent1_impulse = zero
+    cp0.tangent2_impulse = zero
+    mut count := usize(1)
+
+    if cnt == u32(2) && hh_a > zero {
+        ps1x := p0x + dsx * t1; ps1y := p0y + dsy * t1; ps1z := p0z + dsz * t1
+        if len_sq3(ps1x - ps0x, ps1y - ps0y, ps1z - ps0z) > f32(1.0e-6) {
+            pb1x := fclamp(ps1x, -hx, hx); pb1y := fclamp(ps1y, -hy, hy); pb1z := fclamp(ps1z, -hz, hz)
+            pen1 := r_a - dot3(pb1x - ps1x, pb1y - ps1y, pb1z - ps1z, lnx, lny, lnz)
+            if pen1 >= -max_sep {
+                cp1 := &mut out.points[count]
+                basis_to_world_to(ps1x + lnx * r_a, ps1y + lny * r_a, ps1z + lnz * r_a, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp1.world_a)
+                basis_to_world_to(pb1x, pb1y, pb1z, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp1.world_b)
+                qinv_rot_xyzw_to(qax, qay, qaz, qaw, cp1.world_a.x - pax, cp1.world_a.y - pay, cp1.world_a.z - paz, &mut cp1.local_a)
+                cp1.local_b.x = pb1x; cp1.local_b.y = pb1y; cp1.local_b.z = pb1z
+                cp1.normal.x = wnx; cp1.normal.y = wny; cp1.normal.z = wnz
+                cp1.penetration = pen1
+                cp1.feature_id = FEAT_CAPSULE_BOX_OUT.bit_or(u32(3))
+                cp1.normal_impulse = zero
+                cp1.tangent1_impulse = zero
+                cp1.tangent2_impulse = zero
+                count = count + usize(1)
+            }
+        }
+    }
+    out.count = u32(count)
+    finalize_speculative_flag(out)
+    true
+}
+
+// Cold path when capsule spine intersects/enters the box volume (3 face + 3 edge SAT axes).
+// Precomputed frame passed via single stack pointer ctx (x1); zero redundant math or stack-arg spills.
+fn collide_capsule_box_inside(
+    out: &mut ContactManifold,
+    ctx: *mut f32,
+    xf_a: &Transform,
+    xf_b: &Transform,
+    r_a: f32, hh_a: f32, max_sep: f32,
+    hx: f32, hy: f32, hz: f32,
+) -> bool {
+    b0x := unsafe { ctx.read() }; b0y := unsafe { ctx.add(usize(1)).read() }; b0z := unsafe { ctx.add(usize(2)).read() }
+    b1x := unsafe { ctx.add(usize(3)).read() }; b1y := unsafe { ctx.add(usize(4)).read() }; b1z := unsafe { ctx.add(usize(5)).read() }
+    b2x := unsafe { ctx.add(usize(6)).read() }; b2y := unsafe { ctx.add(usize(7)).read() }; b2z := unsafe { ctx.add(usize(8)).read() }
+    qax := unsafe { ctx.add(usize(9)).read() }; qay := unsafe { ctx.add(usize(10)).read() }; qaz := unsafe { ctx.add(usize(11)).read() }; qaw := unsafe { ctx.add(usize(12)).read() }
+    cx := unsafe { ctx.add(usize(13)).read() }; cy := unsafe { ctx.add(usize(14)).read() }; cz := unsafe { ctx.add(usize(15)).read() }
+    ux := unsafe { ctx.add(usize(16)).read() }; uy := unsafe { ctx.add(usize(17)).read() }; uz := unsafe { ctx.add(usize(18)).read() }
+    p0x := unsafe { ctx.add(usize(19)).read() }; p0y := unsafe { ctx.add(usize(20)).read() }; p0z := unsafe { ctx.add(usize(21)).read() }
+    dsx := unsafe { ctx.add(usize(22)).read() }; dsy := unsafe { ctx.add(usize(23)).read() }; dsz := unsafe { ctx.add(usize(24)).read() }
+    p1x := p0x + dsx; p1y := p0y + dsy; p1z := p0z + dsz
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+
+    zero := f32(0.0)
+    mut best_face_pen := hh_a * ux.abs() + hx - cx.abs()
+    mut best_face_axis := 0
+    mut bfn_sgn := if cx >= zero { f32(-1.0) } else { f32(1.0) }
+
+    pen_y := hh_a * uy.abs() + hy - cy.abs()
+    if pen_y < best_face_pen {
+        best_face_pen = pen_y; best_face_axis = 1
+        bfn_sgn = if cy >= zero { f32(-1.0) } else { f32(1.0) }
+    }
+    pen_z := hh_a * uz.abs() + hz - cz.abs()
+    if pen_z < best_face_pen {
+        best_face_pen = pen_z; best_face_axis = 2
+        bfn_sgn = if cz >= zero { f32(-1.0) } else { f32(1.0) }
+    }
+
+    mut best_edge_pen := f32(3.4e38)
+    mut best_edge_axis := -1
+    mut benx := zero; mut beny := f32(1.0); mut benz := zero
+
+    if hh_a > zero {
+        lsq0 := uz * uz + uy * uy
+        if lsq0 > f32(1.0e-4) {
+            inv := f32(1.0) / lsq0.sqrt()
+            ny := uz * inv; nz := -uy * inv
+            cs := cy * ny + cz * nz
+            p := hy * ny.abs() + hz * nz.abs() - cs.abs()
+            if p < best_edge_pen {
+                best_edge_pen = p; best_edge_axis = 0
+                sgn := if cs >= zero { f32(-1.0) } else { f32(1.0) }
+                benx = zero; beny = ny * sgn; benz = nz * sgn
+            }
+        }
+        lsq1 := uz * uz + ux * ux
+        if lsq1 > f32(1.0e-4) {
+            inv := f32(1.0) / lsq1.sqrt()
+            nx := -uz * inv; nz := ux * inv
+            cs := cx * nx + cz * nz
+            p := hx * nx.abs() + hz * nz.abs() - cs.abs()
+            if p < best_edge_pen {
+                best_edge_pen = p; best_edge_axis = 1
+                sgn := if cs >= zero { f32(-1.0) } else { f32(1.0) }
+                benx = nx * sgn; beny = zero; benz = nz * sgn
+            }
+        }
+        lsq2 := uy * uy + ux * ux
+        if lsq2 > f32(1.0e-4) {
+            inv := f32(1.0) / lsq2.sqrt()
+            nx := uy * inv; ny := -ux * inv
+            cs := cx * nx + cy * ny
+            p := hx * nx.abs() + hy * ny.abs() - cs.abs()
+            if p < best_edge_pen {
+                best_edge_pen = p; best_edge_axis = 2
+                sgn := if cs >= zero { f32(-1.0) } else { f32(1.0) }
+                benx = nx * sgn; beny = ny * sgn; benz = zero
+            }
+        }
+    }
+
+    if best_edge_axis >= 0 && best_edge_pen < best_face_pen * f32(0.95) - f32(0.001) {
+        (wnx, wny, wnz) := basis_dir_to_world(benx, beny, benz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z)
+        set_manifold_basis(out, wnx, wny, wnz)
+        k := best_edge_axis
+        ecx := if k == 0 { zero } else if benx <= zero { hx } else { -hx }
+        ecy := if k == 1 { zero } else if beny <= zero { hy } else { -hy }
+        ecz := if k == 2 { zero } else if benz <= zero { hz } else { -hz }
+        edx := if k == 0 { hx } else { zero }
+        edy := if k == 1 { hy } else { zero }
+        edz := if k == 2 { hz } else { zero }
+        (_, _, psx, psy, psz, pex, pey, pez) := closest_seg_seg_f32(
+            p0x, p0y, p0z, p1x, p1y, p1z,
+            ecx - edx, ecy - edy, ecz - edz,
+            ecx + edx, ecy + edy, ecz + edz,
+        )
+        pen := r_a + dot3(psx - pex, psy - pey, psz - pez, benx, beny, benz)
+        cp := &mut out.points[0]
+        basis_to_world_to(psx + benx * r_a, psy + beny * r_a, psz + benz * r_a, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_a)
+        basis_to_world_to(pex, pey, pez, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_b)
+        qinv_rot_xyzw_to(qax, qay, qaz, qaw, cp.world_a.x - pax, cp.world_a.y - pay, cp.world_a.z - paz, &mut cp.local_a)
+        cp.local_b.x = pex; cp.local_b.y = pey; cp.local_b.z = pez
+        cp.normal.x = wnx; cp.normal.y = wny; cp.normal.z = wnz
+        cp.penetration = pen
+        cp.feature_id = FEAT_CAPSULE_BOX_EDGE.bit_or(u32(k))
+        cp.normal_impulse = zero
+        cp.tangent1_impulse = zero
+        cp.tangent2_impulse = zero
+        out.count = u32(1)
+        return true
+    }
+
+    // Face axis won: bfn is a pure signed cardinal axis (±e_{best_face_axis}).
+    bfnx := if best_face_axis == 0 { bfn_sgn } else { zero }
+    bfny := if best_face_axis == 1 { bfn_sgn } else { zero }
+    bfnz := if best_face_axis == 2 { bfn_sgn } else { zero }
+    (ba0x, ba0y, ba0z) := pick_axis9(b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, best_face_axis)
+    wnx := ba0x * bfn_sgn; wny := ba0y * bfn_sgn; wnz := ba0z * bfn_sgn
+    set_manifold_basis(out, wnx, wny, wnz)
+    u_ax := (best_face_axis + 1) % 3
+    v_ax := (best_face_axis + 2) % 3
+    hu := pick_comp3(hx, hy, hz, u_ax)
+    hv := pick_comp3(hx, hy, hz, v_ax)
+    hf := pick_comp3(hx, hy, hz, best_face_axis)
+    face_id := u32(best_face_axis * 2) + (if bfn_sgn > zero { u32(1) } else { u32(0) })
+
+    mut count := usize(0)
+    (hit_clip, tc0, tc1) := clip_seg_to_face(p0x, p0y, p0z, dsx, dsy, dsz, u_ax, v_ax, hu, hv)
+    if hit_clip {
+        ps0x := p0x + dsx * tc0; ps0y := p0y + dsy * tc0; ps0z := p0z + dsz * tc0
+        sep0 := -(pick_comp3(ps0x, ps0y, ps0z, best_face_axis) * bfn_sgn) - hf
+        pen0 := r_a - sep0
+        if pen0 >= -max_sep {
+            lb0x := ps0x + bfnx * sep0; lb0y := ps0y + bfny * sep0; lb0z := ps0z + bfnz * sep0
+            cp0 := &mut out.points[count]
+            basis_to_world_to(ps0x + bfnx * r_a, ps0y + bfny * r_a, ps0z + bfnz * r_a, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp0.world_a)
+            basis_to_world_to(lb0x, lb0y, lb0z, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp0.world_b)
+            qinv_rot_xyzw_to(qax, qay, qaz, qaw, cp0.world_a.x - pax, cp0.world_a.y - pay, cp0.world_a.z - paz, &mut cp0.local_a)
+            cp0.local_b.x = lb0x; cp0.local_b.y = lb0y; cp0.local_b.z = lb0z
+            cp0.normal.x = wnx; cp0.normal.y = wny; cp0.normal.z = wnz
+            cp0.penetration = pen0
+            cp0.feature_id = FEAT_CAPSULE_BOX_FACE.bit_or(face_id.shl(u32(4)))
+            cp0.normal_impulse = zero
+            cp0.tangent1_impulse = zero
+            cp0.tangent2_impulse = zero
+            count = count + usize(1)
+        }
+
+        ps1x := p0x + dsx * tc1; ps1y := p0y + dsy * tc1; ps1z := p0z + dsz * tc1
+        if hh_a > zero && len_sq3(ps1x - ps0x, ps1y - ps0y, ps1z - ps0z) > f32(1.0e-6) {
+            sep1 := -(pick_comp3(ps1x, ps1y, ps1z, best_face_axis) * bfn_sgn) - hf
+            pen1 := r_a - sep1
+            if pen1 >= -max_sep {
+                lb1x := ps1x + bfnx * sep1; lb1y := ps1y + bfny * sep1; lb1z := ps1z + bfnz * sep1
+                cp1 := &mut out.points[count]
+                basis_to_world_to(ps1x + bfnx * r_a, ps1y + bfny * r_a, ps1z + bfnz * r_a, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp1.world_a)
+                basis_to_world_to(lb1x, lb1y, lb1z, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp1.world_b)
+                qinv_rot_xyzw_to(qax, qay, qaz, qaw, cp1.world_a.x - pax, cp1.world_a.y - pay, cp1.world_a.z - paz, &mut cp1.local_a)
+                cp1.local_b.x = lb1x; cp1.local_b.y = lb1y; cp1.local_b.z = lb1z
+                cp1.normal.x = wnx; cp1.normal.y = wny; cp1.normal.z = wnz
+                cp1.penetration = pen1
+                cp1.feature_id = FEAT_CAPSULE_BOX_FACE.bit_or(face_id.shl(u32(4))).bit_or(u32(1))
+                cp1.normal_impulse = zero
+                cp1.tangent1_impulse = zero
+                cp1.tangent2_impulse = zero
+                count = count + usize(1)
+            }
+        }
+    }
+
+    if count == usize(0) {
+        use_p1 := (pick_comp3(p1x, p1y, p1z, best_face_axis) * bfn_sgn) > (pick_comp3(p0x, p0y, p0z, best_face_axis) * bfn_sgn)
+        pdx := if use_p1 { p1x } else { p0x }
+        pdy := if use_p1 { p1y } else { p0y }
+        pdz := if use_p1 { p1z } else { p0z }
+        sep := -(pick_comp3(pdx, pdy, pdz, best_face_axis) * bfn_sgn) - hf
+        pen := r_a - sep
+        lbx := pdx + bfnx * sep; lby := pdy + bfny * sep; lbz := pdz + bfnz * sep
+        cp := &mut out.points[0]
+        basis_to_world_to(pdx + bfnx * r_a, pdy + bfny * r_a, pdz + bfnz * r_a, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_a)
+        basis_to_world_to(lbx, lby, lbz, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_b)
+        qinv_rot_xyzw_to(qax, qay, qaz, qaw, cp.world_a.x - pax, cp.world_a.y - pay, cp.world_a.z - paz, &mut cp.local_a)
+        cp.local_b.x = lbx; cp.local_b.y = lby; cp.local_b.z = lbz
+        cp.normal.x = wnx; cp.normal.y = wny; cp.normal.z = wnz
+        cp.penetration = pen
+        cp.feature_id = FEAT_CAPSULE_BOX_FACE.bit_or(face_id.shl(u32(4))).bit_or(u32(2))
+        cp.normal_impulse = zero
+        cp.tangent1_impulse = zero
+        cp.tangent2_impulse = zero
+        count = usize(1)
+    }
+    out.count = u32(count)
+    finalize_speculative_flag(out)
+    true
+}
+
+@thread_safe
+pub fn collide_capsule_box(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut r_a := shape_a.radius
+    mut hh_a := shape_a.half_height
+    mut max_sep := spec_dist
+    mut hx := shape_b.half_extents.x
+    mut hy := shape_b.half_extents.y
+    mut hz := shape_b.half_extents.z
+    if r_a < zero || hh_a < zero || max_sep < zero || hx < zero || hy < zero || hz < zero {
+        r_a = fmax0(r_a); hh_a = fmax0(hh_a); max_sep = fmax0(max_sep)
+        hx = fmax0(hx); hy = fmax0(hy); hz = fmax0(hz)
+    }
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    rx := pax - pbx; ry := pay - pby; rz := paz - pbz
+    // Fast zero-sqrt bounding-sphere reject before basis/axis math.
+    cap_bound := r_a + hh_a + max_sep
+    if len_sq3(rx, ry, rz) > f32(2.0) * (cap_bound * cap_bound + len_sq3(hx, hy, hz)) {
+        return false
+    }
+    (b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z) := quat_basis9(&xf_b.rot)
+    qa_arr: [F32x4; 1] = [xf_a.rot.to_f32x4()]
+    qap := qa_arr.as_ptr().cast<f32>()
+    qax := unsafe { qap.read() }
+    qay := unsafe { qap.add(usize(1)).read() }
+    qaz := unsafe { qap.add(usize(2)).read() }
+    qaw := unsafe { qap.add(usize(3)).read() }
+    (uax, uay, uaz) := quat_axis_y_xyzw(qax, qay, qaz, qaw)
+    cx := dot3(rx, ry, rz, b0x, b0y, b0z)
+    cy := dot3(rx, ry, rz, b1x, b1y, b1z)
+    cz := dot3(rx, ry, rz, b2x, b2y, b2z)
+    ux := dot3(uax, uay, uaz, b0x, b0y, b0z)
+    uy := dot3(uax, uay, uaz, b1x, b1y, b1z)
+    uz := dot3(uax, uay, uaz, b2x, b2y, b2z)
+
+    p0x := cx - ux * hh_a; p0y := cy - uy * hh_a; p0z := cz - uz * hh_a
+    two_hh := hh_a + hh_a
+    dsx := ux * two_hh; dsy := uy * two_hh; dsz := uz * two_hh
+    p1x := p0x + dsx; p1y := p0y + dsy; p1z := p0z + dsz
+
+    // Fast inline slab check: strictly-outside & endpoint-inside bypass seg_intersects_aabb.
+    sep_out := (p0x > hx && p1x > hx) || (p0x < -hx && p1x < -hx) ||
+        (p0y > hy && p1y > hy) || (p0y < -hy && p1y < -hy) ||
+        (p0z > hz && p1z > hz) || (p0z < -hz && p1z < -hz)
+    p0_in := !sep_out && p0x >= -hx && p0x <= hx && p0y >= -hy && p0y <= hy && p0z >= -hz && p0z <= hz
+    p1_in := !sep_out && !p0_in && p1x >= -hx && p1x <= hx && p1y >= -hy && p1y <= hy && p1z >= -hz && p1z <= hz
+    is_outside := sep_out || (!p0_in && !p1_in && !seg_intersects_aabb(p0x, p0y, p0z, dsx, dsy, dsz, hx, hy, hz))
+
+    if is_outside {
+        // KKT fast exits for convex f(t) = 0.5 * ||p(t) - clamp(p(t), -h, h)||^2.
+        c0x := fclamp(p0x, -hx, hx); c0y := fclamp(p0y, -hy, hy); c0z := fclamp(p0z, -hz, hz)
+        e0x := p0x - c0x; e0y := p0y - c0y; e0z := p0z - c0z
+        max_dist := r_a + max_sep
+
+        if dot3(e0x, e0y, e0z, dsx, dsy, dsz) > f32(1.0e-7) {
+            dist_sq := len_sq3(e0x, e0y, e0z)
+            if !is_fin(dist_sq) || dist_sq > max_dist * max_dist { return false }
+            dist := dist_sq.sqrt()
+            inv := f32(1.0) / dist
+            lnx := -e0x * inv; lny := -e0y * inv; lnz := -e0z * inv
+            (wnx, wny, wnz) := basis_dir_to_world(lnx, lny, lnz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z)
+            set_manifold_basis(out, wnx, wny, wnz)
+            nax := wnx * r_a; nay := wny * r_a; naz := wnz * r_a
+            pen0 := r_a - dist
+            cp := &mut out.points[0]
+            cp.world_a.x = pax - uax * hh_a + nax; cp.world_a.y = pay - uay * hh_a + nay; cp.world_a.z = paz - uaz * hh_a + naz
+            basis_to_world_to(c0x, c0y, c0z, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_b)
+            qinv_rot_xyzw_add_y_to(qax, qay, qaz, qaw, nax, nay, naz, -hh_a, &mut cp.local_a)
+            cp.local_b.x = c0x; cp.local_b.y = c0y; cp.local_b.z = c0z
+            cp.normal.x = wnx; cp.normal.y = wny; cp.normal.z = wnz
+            cp.penetration = pen0
+            cp.feature_id = FEAT_CAPSULE_BOX_OUT
+            cp.normal_impulse = zero
+            cp.tangent1_impulse = zero
+            cp.tangent2_impulse = zero
+            out.count = u32(1)
+            if pen0 < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+            return true
+        }
+
+        c1x := fclamp(p1x, -hx, hx); c1y := fclamp(p1y, -hy, hy); c1z := fclamp(p1z, -hz, hz)
+        e1x := p1x - c1x; e1y := p1y - c1y; e1z := p1z - c1z
+        if dot3(e1x, e1y, e1z, dsx, dsy, dsz) < f32(-1.0e-7) {
+            dist_sq := len_sq3(e1x, e1y, e1z)
+            if !is_fin(dist_sq) || dist_sq > max_dist * max_dist { return false }
+            dist := dist_sq.sqrt()
+            inv := f32(1.0) / dist
+            lnx := -e1x * inv; lny := -e1y * inv; lnz := -e1z * inv
+            (wnx, wny, wnz) := basis_dir_to_world(lnx, lny, lnz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z)
+            set_manifold_basis(out, wnx, wny, wnz)
+            nax := wnx * r_a; nay := wny * r_a; naz := wnz * r_a
+            pen0 := r_a - dist
+            cp := &mut out.points[0]
+            cp.world_a.x = pax + uax * hh_a + nax; cp.world_a.y = pay + uay * hh_a + nay; cp.world_a.z = paz + uaz * hh_a + naz
+            basis_to_world_to(c1x, c1y, c1z, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.world_b)
+            qinv_rot_xyzw_add_y_to(qax, qay, qaz, qaw, nax, nay, naz, hh_a, &mut cp.local_a)
+            cp.local_b.x = c1x; cp.local_b.y = c1y; cp.local_b.z = c1z
+            cp.normal.x = wnx; cp.normal.y = wny; cp.normal.z = wnz
+            cp.penetration = pen0
+            cp.feature_id = FEAT_CAPSULE_BOX_OUT.bit_or(u32(1))
+            cp.normal_impulse = zero
+            cp.tangent1_impulse = zero
+            cp.tangent2_impulse = zero
+            out.count = u32(1)
+            if pen0 < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+            return true
+        }
+
+        mut ctx: [f32; 25] = [
+            b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z,
+            qax, qay, qaz, qaw,
+            cx, cy, cz, ux, uy, uz,
+            p0x, p0y, p0z, dsx, dsy, dsz,
+        ]
+        return collide_capsule_box_outside_general(out, ctx.as_ptr().cast_mut(), xf_a, xf_b, r_a, hh_a, max_sep, hx, hy, hz)
+    }
+
+    mut ctx: [f32; 25] = [
+        b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z,
+        qax, qay, qaz, qaw,
+        cx, cy, cz, ux, uy, uz,
+        p0x, p0y, p0z, dsx, dsy, dsz,
+    ]
+    collide_capsule_box_inside(out, ctx.as_ptr().cast_mut(), xf_a, xf_b, r_a, hh_a, max_sep, hx, hy, hz)
+}
+
+// ---- 8. Box - Plane ----
+
+// Cold path when > 4 corners qualify (deeply submerged box): select the 4 deepest.
+fn collide_box_plane_submerged(
+    out: &mut ContactManifold,
+    hx: f32, hy: f32, hz: f32,
+    pax: f32, pay: f32, paz: f32,
+    a0x: f32, a0y: f32, a0z: f32,
+    a1x: f32, a1y: f32, a1z: f32,
+    a2x: f32, a2y: f32, a2z: f32,
+    pnx: f32, pny: f32, pnz: f32,
+    lnx: f32, lny: f32, lnz: f32,
+    pbx: f32, pby: f32, pbz: f32,
+    plane_rot: &Quat,
+    plane_id_rot: bool,
+    center_dist: f32,
+    max_sep: f32,
+) -> bool {
+    mut c_x: [f32; 8] = [f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)]
+    mut c_y: [f32; 8] = [f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)]
+    mut c_z: [f32; 8] = [f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)]
+    mut c_pen: [f32; 8] = [f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0), f32(0.0)]
+    mut c_id: [u32; 8] = [u32(0), u32(0), u32(0), u32(0), u32(0), u32(0), u32(0), u32(0)]
+    mut count := usize(0)
+
+    for i in 0..8 {
+        sx := if i.bit_and(1) != 0 { hx } else { -hx }
+        sy := if i.bit_and(2) != 0 { hy } else { -hy }
+        sz := if i.bit_and(4) != 0 { hz } else { -hz }
+        pen_i := -(center_dist + sx * lnx + sy * lny + sz * lnz)
+        if pen_i >= -max_sep {
+            c_x[count] = sx; c_y[count] = sy; c_z[count] = sz
+            c_pen[count] = pen_i
+            c_id[count] = u32(i)
+            count = count + usize(1)
+        }
+    }
+    if count == usize(0) { return false }
+
+    mut used_mask := u32(0)
+    nx := -pnx; ny := -pny; nz := -pnz
+    (qbx, qby, qbz, qbw) := if plane_id_rot { (f32(0.0), f32(0.0), f32(0.0), f32(1.0)) } else { quat_xyzw(plane_rot) }
+    set_manifold_basis(out, nx, ny, nz)
+    mut max_pen := f32(-3.4e38)
+    for slot in 0..4 {
+        mut best_idx := usize(0)
+        mut best_p := f32(-3.4e38)
+        for k in 0..count {
+            bit := u32(1).shl(u32(k))
+            if used_mask.bit_and(bit) == u32(0) && c_pen[k] > best_p {
+                best_p = c_pen[k]
+                best_idx = k
+            }
+        }
+        used_mask = used_mask.bit_or(u32(1).shl(u32(best_idx)))
+        if best_p > max_pen { max_pen = best_p }
+        lax := c_x[best_idx]; lay := c_y[best_idx]; laz := c_z[best_idx]
+        (wax, way, waz) := basis_to_world(lax, lay, laz, pax, pay, paz, a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z)
+        wbx := wax + pnx * best_p; wby := way + pny * best_p; wbz := waz + pnz * best_p
+        (lbx, lby, lbz) := if plane_id_rot {
+            (wbx - pbx, wby - pby, wbz - pbz)
+        } else {
+            qinv_rot(qbx, qby, qbz, qbw, wbx - pbx, wby - pby, wbz - pbz)
+        }
+        write_contact(out, usize(slot), wax, way, waz, wbx, wby, wbz, lax, lay, laz, lbx, lby, lbz, nx, ny, nz, best_p, FEAT_BOX_PLANE.bit_or(c_id[best_idx]))
+    }
+    out.count = u32(4)
+    if max_pen < f32(0.0) { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+@inline(always)
+@thread_safe
+pub fn collide_box_plane(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut max_sep := spec_dist
+    mut hx := shape_a.half_extents.x
+    mut hy := shape_a.half_extents.y
+    mut hz := shape_a.half_extents.z
+    if max_sep < zero || hx < zero || hy < zero || hz < zero {
+        max_sep = fmax0(max_sep); hx = fmax0(hx); hy = fmax0(hy); hz = fmax0(hz)
+    }
+    (a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z) := quat_basis9(&xf_a.rot)
+    (pnx, pny, pnz, pd, plane_id_rot) := world_plane4(shape_b, xf_b)
+
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    lnx := dot3(pnx, pny, pnz, a0x, a0y, a0z)
+    lny := dot3(pnx, pny, pnz, a1x, a1y, a1z)
+    lnz := dot3(pnx, pny, pnz, a2x, a2y, a2z)
+    dx := hx * lnx; dy := hy * lny; dz := hz * lnz
+    box_r := dx.abs() + dy.abs() + dz.abs()
+    center_dist := dot3(pnx, pny, pnz, pax, pay, paz) - pd
+    if !is_fin(center_dist) || center_dist - box_r > max_sep {
+        return false
+    }
+
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    // Deeply submerged box (>4 corners possible): delegate to cold 4-deepest selector.
+    if center_dist + box_r <= max_sep {
+        return collide_box_plane_submerged(
+            out, hx, hy, hz, pax, pay, paz,
+            a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z,
+            pnx, pny, pnz, lnx, lny, lnz, pbx, pby, pbz, &xf_b.rot, plane_id_rot,
+            center_dist, max_sep,
+        )
+    }
+
+    // Stream corners directly into out.points (zero local arrays!).
+    nx := -pnx; ny := -pny; nz := -pnz
+    (qbx, qby, qbz, qbw) := if plane_id_rot { (zero, zero, zero, f32(1.0)) } else { quat_xyzw(&xf_b.rot) }
+    mut count := usize(0)
+    mut max_pen := f32(-3.4e38)
+
+    for i in 0..8 {
+        sx := if i.bit_and(1) != 0 { hx } else { -hx }
+        sy := if i.bit_and(2) != 0 { hy } else { -hy }
+        sz := if i.bit_and(4) != 0 { hz } else { -hz }
+        pen_i := -(center_dist + sx * lnx + sy * lny + sz * lnz)
+        if pen_i >= -max_sep {
+            if count == usize(4) {
+                return collide_box_plane_submerged(
+                    out, hx, hy, hz, pax, pay, paz,
+                    a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z,
+                    pnx, pny, pnz, lnx, lny, lnz, pbx, pby, pbz, &xf_b.rot, plane_id_rot,
+                    center_dist, max_sep,
+                )
+            }
+            if count == usize(0) { set_manifold_basis(out, nx, ny, nz) }
+            if pen_i > max_pen { max_pen = pen_i }
+            cp := &mut out.points[count]
+            basis_to_world_to(sx, sy, sz, pax, pay, paz, a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z, &mut cp.world_a)
+            wbx := cp.world_a.x + pnx * pen_i; wby := cp.world_a.y + pny * pen_i; wbz := cp.world_a.z + pnz * pen_i
+            cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+            cp.local_a.x = sx; cp.local_a.y = sy; cp.local_a.z = sz
+            if plane_id_rot {
+                cp.local_b.x = wbx - pbx; cp.local_b.y = wby - pby; cp.local_b.z = wbz - pbz
+            } else {
+                qinv_rot_xyzw_to(qbx, qby, qbz, qbw, wbx - pbx, wby - pby, wbz - pbz, &mut cp.local_b)
+            }
+            cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+            cp.penetration = pen_i
+            cp.feature_id = FEAT_BOX_PLANE.bit_or(u32(i))
+            cp.normal_impulse = zero
+            cp.tangent1_impulse = zero
+            cp.tangent2_impulse = zero
+            count = count + usize(1)
+        }
+    }
+    if count == usize(0) { return false }
+    out.count = u32(count)
+    if max_pen < f32(0.0) { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+// ---- 9. Box - Box (15-axis SAT + Sutherland-Hodgman Reference/Incident Clipping) ----
+
+@repr(C)
+struct ClipVertex {
+    px: f32,
+    py: f32,
+    pz: f32,
+    edges: u32, // in_edge (bits 0..2) | (out_edge << 4)
+}
+
+@inline(always)
+@thread_safe
+fn cv_zero() -> ClipVertex {
+    ClipVertex { px: f32(0.0), py: f32(0.0), pz: f32(0.0), edges: u32(0) }
+}
+
+@inline(always)
+@thread_safe
+fn clip_poly_plane(
+    src: *mut ClipVertex,
+    in_count: usize,
+    plx: f32, ply: f32, plz: f32,
+    pnx: f32, pny: f32, pnz: f32,
+    plane_edge_id: u32,
+    clip_eps: f32,
+    dst: *mut ClipVertex,
+) -> usize {
+    if in_count == usize(0) { return usize(0) }
+    mut out_count := usize(0)
+    mut prev := unsafe { src.add(in_count - usize(1)).read() }
+    mut prev_d := dot3(prev.px - plx, prev.py - ply, prev.pz - plz, pnx, pny, pnz)
+    one := f32(1.0)
+    grazing_hi := one - f32(1.0e-5)
+    grazing_lo := f32(1.0e-5)
+    eps_d := f32(1.0e-12)
+    pe_shl4 := plane_edge_id.shl(u32(4))
+
+    for i in 0..in_count {
+        curr := unsafe { src.add(i).read() }
+        curr_d := dot3(curr.px - plx, curr.py - ply, curr.pz - plz, pnx, pny, pnz)
+        prev_in := prev_d <= clip_eps
+        curr_in := curr_d <= clip_eps
+
+        if curr_in {
+            if !prev_in {
+                denom := prev_d - curr_d
+                t := if denom.abs() > eps_d { fclamp(prev_d / denom, f32(0.0), one) } else { one }
+                // Avoid emitting a grazing intersection right on top of `curr` (preserves corner feature_id).
+                if t < grazing_hi && out_count < usize(8) {
+                    unsafe {
+                        dst.add(out_count).write(ClipVertex {
+                            px: prev.px + (curr.px - prev.px) * t,
+                            py: prev.py + (curr.py - prev.py) * t,
+                            pz: prev.pz + (curr.pz - prev.pz) * t,
+                            edges: plane_edge_id.bit_or(curr.edges.bit_and(u32(7)).shl(u32(4))),
+                        })
+                    }
+                    out_count = out_count + usize(1)
+                }
+            }
+            if out_count < usize(8) {
+                unsafe { dst.add(out_count).write(curr) }
+                out_count = out_count + usize(1)
+            }
+        } else if prev_in {
+            denom := prev_d - curr_d
+            t := if denom.abs() > eps_d { fclamp(prev_d / denom, f32(0.0), one) } else { f32(0.0) }
+            // Avoid emitting a grazing intersection right on top of `prev` (preserves corner feature_id).
+            if t > grazing_lo && out_count < usize(8) {
+                unsafe {
+                    dst.add(out_count).write(ClipVertex {
+                        px: prev.px + (curr.px - prev.px) * t,
+                        py: prev.py + (curr.py - prev.py) * t,
+                        pz: prev.pz + (curr.pz - prev.pz) * t,
+                        edges: prev.edges.shr(u32(4)).bit_and(u32(7)).bit_or(pe_shl4),
+                    })
+                }
+                out_count = out_count + usize(1)
+            }
+        }
+        prev = curr
+        prev_d = curr_d
+    }
+    out_count
+}
+
+@inline(always)
+@thread_safe
+fn cross_dot(
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> f32 {
+    dot3(
+        ay * bz - az * by,
+        az * bx - ax * bz,
+        ax * by - ay * bx,
+        nx, ny, nz,
+    )
+}
+
+@inline(always)
+@thread_safe
+fn reduce_to_4_points(
+    pts: *mut ClipVertex,
+    pens: *mut f32,
+    count: usize,
+    nrx: f32, nry: f32, nrz: f32,
+) -> (usize, usize, usize, usize) {
+    mut i0 := usize(0)
+    mut max_pen := unsafe { pens.read() }
+    for i in 1..count {
+        pi := unsafe { pens.add(i).read() }
+        if pi > max_pen {
+            max_pen = pi
+            i0 = i
+        }
+    }
+    p0 := unsafe { pts.add(i0).read() }
+    p0x := p0.px; p0y := p0.py; p0z := p0.pz
+
+    mut i1 := i0
+    mut max_dsq := f32(-1.0)
+    for i in 0..count {
+        if i == i0 { continue }
+        pi := unsafe { pts.add(i).read() }
+        dsq := len_sq3(pi.px - p0x, pi.py - p0y, pi.pz - p0z)
+        if dsq > max_dsq {
+            max_dsq = dsq
+            i1 = i
+        }
+    }
+    p1 := unsafe { pts.add(i1).read() }
+    p1x := p1.px; p1y := p1.py; p1z := p1.pz
+
+    e01x := p1x - p0x; e01y := p1y - p0y; e01z := p1z - p0z
+    mut i2 := i0
+    mut max_area := f32(-1.0)
+    mut best_signed := f32(0.0)
+    for i in 0..count {
+        if i == i0 || i == i1 { continue }
+        pi := unsafe { pts.add(i).read() }
+        sa := cross_dot(e01x, e01y, e01z, pi.px - p0x, pi.py - p0y, pi.pz - p0z, nrx, nry, nrz)
+        aa := sa.abs()
+        if aa > max_area {
+            max_area = aa
+            best_signed = sa
+            i2 = i
+        }
+    }
+
+    mut ti1 := i1
+    mut ti2 := i2
+    if best_signed < f32(0.0) {
+        tmp := ti1; ti1 = ti2; ti2 = tmp
+    }
+    tp1 := unsafe { pts.add(ti1).read() }
+    tp2 := unsafe { pts.add(ti2).read() }
+    tp1x := tp1.px; tp1y := tp1.py; tp1z := tp1.pz
+    tp2x := tp2.px; tp2y := tp2.py; tp2z := tp2.pz
+    te01x := tp1x - p0x; te01y := tp1y - p0y; te01z := tp1z - p0z
+    te12x := tp2x - tp1x; te12y := tp2y - tp1y; te12z := tp2z - tp1z
+    te20x := p0x - tp2x; te20y := p0y - tp2y; te20z := p0z - tp2z
+
+    mut i3 := usize(0)
+    mut found_i3 := false
+    mut max_ext := f32(-3.4e38)
+    for i in 0..count {
+        if i == i0 || i == i1 || i == i2 { continue }
+        pi := unsafe { pts.add(i).read() }
+        px := pi.px; py := pi.py; pz := pi.pz
+        c0 := -cross_dot(te01x, te01y, te01z, px - p0x, py - p0y, pz - p0z, nrx, nry, nrz)
+        c1 := -cross_dot(te12x, te12y, te12z, px - tp1x, py - tp1y, pz - tp1z, nrx, nry, nrz)
+        c2 := -cross_dot(te20x, te20y, te20z, px - tp2x, py - tp2y, pz - tp2z, nrx, nry, nrz)
+        ext := fmax(fmax(c0, c1), c2)
+        if !found_i3 || ext > max_ext {
+            max_ext = ext
+            i3 = i
+            found_i3 = true
+        }
+    }
+    (i0, i1, i2, i3)
+}
+
+// Cold edge-edge contact builder outlined with register-only args (zero stack-arg spills).
+fn collide_box_box_edge_contact(
+    out: &mut ContactManifold,
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    best_edge_axis: i32,
+    max_sep: f32,
+) -> bool {
+    zero := f32(0.0)
+    hax := fmax0(shape_a.half_extents.x); hay := fmax0(shape_a.half_extents.y); haz := fmax0(shape_a.half_extents.z)
+    hbx := fmax0(shape_b.half_extents.x); hby := fmax0(shape_b.half_extents.y); hbz := fmax0(shape_b.half_extents.z)
+    (a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z) := quat_basis9(&xf_a.rot)
+    (b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z) := quat_basis9(&xf_b.rot)
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    twx := pbx - pax; twy := pby - pay; twz := pbz - paz
+
+    ei := (best_edge_axis - 6) / 3
+    ej := (best_edge_axis - 6) % 3
+    (dax, day, daz) := pick_axis9(a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z, ei)
+    (dbx, dby, dbz) := pick_axis9(b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, ej)
+    (cnx, cny, cnz) := safe_unit3(day * dbz - daz * dby, daz * dbx - dax * dbz, dax * dby - day * dbx)
+    flip_n := dot3(cnx, cny, cnz, twx, twy, twz) < zero
+    nx := if flip_n { -cnx } else { cnx }
+    ny := if flip_n { -cny } else { cny }
+    nz := if flip_n { -cnz } else { cnz }
+
+    mut eax := pax; mut eay := pay; mut eaz := paz
+    mut sa_bits := u32(0)
+    for k in 0..3 {
+        if k == ei { continue }
+        (akx, aky, akz) := pick_axis9(a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z, k)
+        hk := pick_comp3(hax, hay, haz, k)
+        if dot3(akx, aky, akz, nx, ny, nz) >= zero {
+            eax = eax + akx * hk; eay = eay + aky * hk; eaz = eaz + akz * hk
+            sa_bits = sa_bits.bit_or(u32(1).shl(u32(k)))
+        } else {
+            eax = eax - akx * hk; eay = eay - aky * hk; eaz = eaz - akz * hk
+        }
+    }
+    ha_e := pick_comp3(hax, hay, haz, ei)
+
+    mut ebx := pbx; mut eby := pby; mut ebz := pbz
+    mut sb_bits := u32(0)
+    for k in 0..3 {
+        if k == ej { continue }
+        (bkx, bky, bkz) := pick_axis9(b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, k)
+        hk := pick_comp3(hbx, hby, hbz, k)
+        if dot3(bkx, bky, bkz, nx, ny, nz) <= zero {
+            ebx = ebx + bkx * hk; eby = eby + bky * hk; ebz = ebz + bkz * hk
+            sb_bits = sb_bits.bit_or(u32(1).shl(u32(k)))
+        } else {
+            ebx = ebx - bkx * hk; eby = eby - bky * hk; ebz = ebz - bkz * hk
+        }
+    }
+    hb_e := pick_comp3(hbx, hby, hbz, ej)
+
+    (_, _, wax, way, waz, wbx, wby, wbz) := closest_seg_seg_f32(
+        eax - dax * ha_e, eay - day * ha_e, eaz - daz * ha_e,
+        eax + dax * ha_e, eay + day * ha_e, eaz + daz * ha_e,
+        ebx - dbx * hb_e, eby - dby * hb_e, ebz - dbz * hb_e,
+        ebx + dbx * hb_e, eby + dby * hb_e, ebz + dbz * hb_e,
+    )
+    pen := dot3(wax - wbx, way - wby, waz - wbz, nx, ny, nz)
+    if !is_fin(pen) || pen < -max_sep { return false }
+    feat := FEAT_BOX_BOX_EDGE.bit_or(u32(ei)).bit_or(u32(ej).shl(u32(2))).bit_or(sa_bits.shl(u32(4))).bit_or(sb_bits.shl(u32(7)))
+
+    set_manifold_basis(out, nx, ny, nz)
+    cp := &mut out.points[0]
+    cp.world_a.x = wax; cp.world_a.y = way; cp.world_a.z = waz
+    cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+    basis_to_local_to(wax, way, waz, pax, pay, paz, a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z, &mut cp.local_a)
+    basis_to_local_to(wbx, wby, wbz, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.local_b)
+    cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+    cp.penetration = pen
+    cp.feature_id = feat
+    cp.normal_impulse = zero
+    cp.tangent1_impulse = zero
+    cp.tangent2_impulse = zero
+    out.count = u32(1)
+    if pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+    true
+}
+
+// General Sutherland-Hodgman face clipping outlined with precomputed bases pointer (zero redundant
+// quat_basis9x2 and zero 368B stack-arg spill!).
+// packed_axes: flip_ref(b0) | ref_axis(b1..2) | ref_pos_sign(b3) | inc_axis(b4..5) | inc_pos_sign(b6).
+fn collide_box_box_clip_general(
+    out: &mut ContactManifold,
+    bases: *mut f32,
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    packed_axes: u32,
+    max_sep: f32,
+    clip_eps: f32,
+) -> bool {
+    zero := f32(0.0)
+    flip_ref := packed_axes.bit_and(u32(1)) != u32(0)
+    ref_axis := i32(packed_axes.shr(u32(1)).bit_and(u32(3)))
+    ref_pos_sign := packed_axes.bit_and(u32(8)) != u32(0)
+    inc_axis := i32(packed_axes.shr(u32(4)).bit_and(u32(3)))
+    inc_pos_sign := packed_axes.bit_and(u32(64)) != u32(0)
+
+    hax := fmax0(shape_a.half_extents.x); hay := fmax0(shape_a.half_extents.y); haz := fmax0(shape_a.half_extents.z)
+    hbx := fmax0(shape_b.half_extents.x); hby := fmax0(shape_b.half_extents.y); hbz := fmax0(shape_b.half_extents.z)
+    a0x := unsafe { bases.read() }; a0y := unsafe { bases.add(usize(1)).read() }; a0z := unsafe { bases.add(usize(2)).read() }
+    a1x := unsafe { bases.add(usize(3)).read() }; a1y := unsafe { bases.add(usize(4)).read() }; a1z := unsafe { bases.add(usize(5)).read() }
+    a2x := unsafe { bases.add(usize(6)).read() }; a2y := unsafe { bases.add(usize(7)).read() }; a2z := unsafe { bases.add(usize(8)).read() }
+    b0x := unsafe { bases.add(usize(9)).read() }; b0y := unsafe { bases.add(usize(10)).read() }; b0z := unsafe { bases.add(usize(11)).read() }
+    b1x := unsafe { bases.add(usize(12)).read() }; b1y := unsafe { bases.add(usize(13)).read() }; b1z := unsafe { bases.add(usize(14)).read() }
+    b2x := unsafe { bases.add(usize(15)).read() }; b2y := unsafe { bases.add(usize(16)).read() }; b2z := unsafe { bases.add(usize(17)).read() }
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+
+    rpx := if flip_ref { pbx } else { pax }
+    rpy := if flip_ref { pby } else { pay }
+    rpz := if flip_ref { pbz } else { paz }
+    ipx := if flip_ref { pax } else { pbx }
+    ipy := if flip_ref { pay } else { pby }
+    ipz := if flip_ref { paz } else { pbz }
+    rhx := if flip_ref { hbx } else { hax }
+    rhy := if flip_ref { hby } else { hay }
+    rhz := if flip_ref { hbz } else { haz }
+    ihx := if flip_ref { hax } else { hbx }
+    ihy := if flip_ref { hay } else { hby }
+    ihz := if flip_ref { haz } else { hbz }
+
+    r0x := if flip_ref { b0x } else { a0x }; r0y := if flip_ref { b0y } else { a0y }; r0z := if flip_ref { b0z } else { a0z }
+    r1x := if flip_ref { b1x } else { a1x }; r1y := if flip_ref { b1y } else { a1y }; r1z := if flip_ref { b1z } else { a1z }
+    r2x := if flip_ref { b2x } else { a2x }; r2y := if flip_ref { b2y } else { a2y }; r2z := if flip_ref { b2z } else { a2z }
+    i0x := if flip_ref { a0x } else { b0x }; i0y := if flip_ref { a0y } else { b0y }; i0z := if flip_ref { a0z } else { b0z }
+    i1x := if flip_ref { a1x } else { b1x }; i1y := if flip_ref { a1y } else { b1y }; i1z := if flip_ref { a1z } else { b1z }
+    i2x := if flip_ref { a2x } else { b2x }; i2y := if flip_ref { a2y } else { b2y }; i2z := if flip_ref { a2z } else { b2z }
+
+    s_rn := if ref_pos_sign { f32(1.0) } else { f32(-1.0) }
+    (rn0x, rn0y, rn0z) := pick_axis9(r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, ref_axis)
+    nrx := rn0x * s_rn; nry := rn0y * s_rn; nrz := rn0z * s_rn
+
+    ru_idx := (ref_axis + 1) % 3
+    rv_idx := (ref_axis + 2) % 3
+    (s1x, s1y, s1z) := pick_axis9(r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, ru_idx)
+    (s2x, s2y, s2z) := pick_axis9(r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, rv_idx)
+    s1_ext := pick_comp3(rhx, rhy, rhz, ru_idx)
+    s2_ext := pick_comp3(rhx, rhy, rhz, rv_idx)
+    ref_ext := pick_comp3(rhx, rhy, rhz, ref_axis)
+    rcx := rpx + nrx * ref_ext; rcy := rpy + nry * ref_ext; rcz := rpz + nrz * ref_ext
+
+    s_in := if inc_pos_sign { f32(1.0) } else { f32(-1.0) }
+    (in0x, in0y, in0z) := pick_axis9(i0x, i0y, i0z, i1x, i1y, i1z, i2x, i2y, i2z, inc_axis)
+    ic_sgn := pick_comp3(ihx, ihy, ihz, inc_axis) * s_in
+    icx := ipx + in0x * ic_sgn; icy := ipy + in0y * ic_sgn; icz := ipz + in0z * ic_sgn
+
+    iu_idx := (inc_axis + 1) % 3
+    iv_idx := (inc_axis + 2) % 3
+    (iux, iuy, iuz) := pick_axis9(i0x, i0y, i0z, i1x, i1y, i1z, i2x, i2y, i2z, iu_idx)
+    (ivx, ivy, ivz) := pick_axis9(i0x, i0y, i0z, i1x, i1y, i1z, i2x, i2y, i2z, iv_idx)
+    hu_i := pick_comp3(ihx, ihy, ihz, iu_idx)
+    hv_i := pick_comp3(ihx, ihy, ihz, iv_idx)
+    eux := iux * hu_i; euy := iuy * hu_i; euz := iuz * hu_i
+    evx := ivx * hv_i; evy := ivy * hv_i; evz := ivz * hv_i
+
+    dcx := icx - rcx; dcy := icy - rcy; dcz := icz - rcz
+    du_c := dot3(dcx, dcy, dcz, s1x, s1y, s1z)
+    dv_c := dot3(dcx, dcy, dcz, s2x, s2y, s2z)
+    du_e_sum := dot3(eux, euy, euz, s1x, s1y, s1z).abs() + dot3(evx, evy, evz, s1x, s1y, s1z).abs()
+    dv_e_sum := dot3(eux, euy, euz, s2x, s2y, s2z).abs() + dot3(evx, evy, evz, s2x, s2y, s2z).abs()
+
+    ref_face_id := u32(ref_axis * 2) + (if ref_pos_sign { u32(0) } else { u32(1) })
+    inc_face_id := u32(inc_axis * 2) + (if inc_pos_sign { u32(0) } else { u32(1) })
+    base_feat := FEAT_BOX_BOX_FACE
+        .bit_or(if flip_ref { u32(1).shl(u32(14)) } else { u32(0) })
+        .bit_or(ref_face_id.shl(u32(11)))
+        .bit_or(inc_face_id.shl(u32(8)))
+
+    mut buf_a: [ClipVertex; 8] = [
+        ClipVertex { px: icx - eux - evx, py: icy - euy - evy, pz: icz - euz - evz, edges: u32(0x03) },
+        ClipVertex { px: icx + eux - evx, py: icy + euy - evy, pz: icz + euz - evz, edges: u32(0x10) },
+        ClipVertex { px: icx + eux + evx, py: icy + euy + evy, pz: icz + euz + evz, edges: u32(0x21) },
+        ClipVertex { px: icx - eux + evx, py: icy - euy + evy, pz: icz - euz + evz, edges: u32(0x32) },
+        cv_zero(), cv_zero(), cv_zero(), cv_zero(),
+    ]
+    mut buf_b: [ClipVertex; 8] = [
+        cv_zero(), cv_zero(), cv_zero(), cv_zero(),
+        cv_zero(), cv_zero(), cv_zero(), cv_zero(),
+    ]
+
+    // Raw-pointer ping-pong: 4 clip_poly_plane call sites, zero bounds checks, zero copy loop.
+    mut src := buf_a.as_ptr().cast_mut()
+    mut dst := buf_b.as_ptr().cast_mut()
+    mut poly_len := usize(4)
+    if du_c + du_e_sum > s1_ext + clip_eps {
+        poly_len = clip_poly_plane(src, poly_len, rcx + s1x * s1_ext, rcy + s1y * s1_ext, rcz + s1z * s1_ext, s1x, s1y, s1z, u32(4), clip_eps, dst)
+        if poly_len < usize(1) { return false }
+        tmp := src; src = dst; dst = tmp
+    }
+    if -du_c + du_e_sum > s1_ext + clip_eps {
+        poly_len = clip_poly_plane(src, poly_len, rcx - s1x * s1_ext, rcy - s1y * s1_ext, rcz - s1z * s1_ext, -s1x, -s1y, -s1z, u32(5), clip_eps, dst)
+        if poly_len < usize(1) { return false }
+        tmp := src; src = dst; dst = tmp
+    }
+    if dv_c + dv_e_sum > s2_ext + clip_eps {
+        poly_len = clip_poly_plane(src, poly_len, rcx + s2x * s2_ext, rcy + s2y * s2_ext, rcz + s2z * s2_ext, s2x, s2y, s2z, u32(6), clip_eps, dst)
+        if poly_len < usize(1) { return false }
+        tmp := src; src = dst; dst = tmp
+    }
+    if -dv_c + dv_e_sum > s2_ext + clip_eps {
+        poly_len = clip_poly_plane(src, poly_len, rcx - s2x * s2_ext, rcy - s2y * s2_ext, rcz - s2z * s2_ext, -s2x, -s2y, -s2z, u32(7), clip_eps, dst)
+        if poly_len < usize(1) { return false }
+        tmp := src; src = dst; dst = tmp
+    }
+
+    mut pens: [f32; 8] = [zero, zero, zero, zero, zero, zero, zero, zero]
+    pens_p := pens.as_ptr().cast_mut()
+    mut kept := usize(0)
+    for i in 0..poly_len {
+        v := unsafe { src.add(i).read() }
+        sep := dot3(v.px - rcx, v.py - rcy, v.pz - rcz, nrx, nry, nrz)
+        if is_fin(sep) && sep <= max_sep {
+            unsafe {
+                dst.add(kept).write(v)
+                pens_p.add(kept).write(-sep)
+            }
+            kept = kept + usize(1)
+        }
+    }
+    if kept == usize(0) { return false }
+
+    mut emit_count := kept
+    (p0i, p1i, p2i, p3i) := if kept > usize(4) {
+        emit_count = usize(4)
+        reduce_to_4_points(dst, pens_p, kept, nrx, nry, nrz)
+    } else {
+        (usize(0), usize(1), usize(2), usize(3))
+    }
+
+    nx := if flip_ref { -nrx } else { nrx }
+    ny := if flip_ref { -nry } else { nry }
+    nz := if flip_ref { -nrz } else { nrz }
+    set_manifold_basis(out, nx, ny, nz)
+    for s in 0..emit_count {
+        idx := if s == 0 { p0i } else if s == 1 { p1i } else if s == 2 { p2i } else { p3i }
+        v := unsafe { dst.add(idx).read() }
+        pen := unsafe { pens_p.add(idx).read() }
+        prx := v.px + nrx * pen; pry := v.py + nry * pen; prz := v.pz + nrz * pen
+        wax := if flip_ref { v.px } else { prx }
+        way := if flip_ref { v.py } else { pry }
+        waz := if flip_ref { v.pz } else { prz }
+        wbx := if flip_ref { prx } else { v.px }
+        wby := if flip_ref { pry } else { v.py }
+        wbz := if flip_ref { prz } else { v.pz }
+        cp := &mut out.points[s]
+        cp.world_a.x = wax; cp.world_a.y = way; cp.world_a.z = waz
+        cp.world_b.x = wbx; cp.world_b.y = wby; cp.world_b.z = wbz
+        basis_to_local_to(wax, way, waz, pax, pay, paz, a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z, &mut cp.local_a)
+        basis_to_local_to(wbx, wby, wbz, pbx, pby, pbz, b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z, &mut cp.local_b)
+        cp.normal.x = nx; cp.normal.y = ny; cp.normal.z = nz
+        cp.penetration = pen
+        cp.feature_id = base_feat.bit_or(v.edges)
+        cp.normal_impulse = zero
+        cp.tangent1_impulse = zero
+        cp.tangent2_impulse = zero
+    }
+    out.count = u32(emit_count)
+    finalize_speculative_flag(out)
+    true
+}
+
+@thread_safe
+pub fn collide_box_box(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    clear_manifold(out)
+    zero := f32(0.0)
+    mut max_sep := spec_dist
+    mut hax := shape_a.half_extents.x; mut hay := shape_a.half_extents.y; mut haz := shape_a.half_extents.z
+    mut hbx := shape_b.half_extents.x; mut hby := shape_b.half_extents.y; mut hbz := shape_b.half_extents.z
+    if max_sep < zero || hax < zero || hay < zero || haz < zero || hbx < zero || hby < zero || hbz < zero {
+        max_sep = fmax0(max_sep)
+        hax = fmax0(hax); hay = fmax0(hay); haz = fmax0(haz)
+        hbx = fmax0(hbx); hby = fmax0(hby); hbz = fmax0(hbz)
+    }
+
+    pax := xf_a.pos.x; pay := xf_a.pos.y; paz := xf_a.pos.z
+    pbx := xf_b.pos.x; pby := xf_b.pos.y; pbz := xf_b.pos.z
+    twx := pbx - pax; twy := pby - pay; twz := pbz - paz
+    tw_lsq := len_sq3(twx, twy, twz)
+    if !is_fin(tw_lsq) { return false }
+    // Zero-sqrt exact AM-GM bounding-sphere reject before both quaternion->basis conversions.
+    r_pair_sq := len_sq3(hax, hay, haz) + len_sq3(hbx, hby, hbz)
+    reject_sq := if max_sep == zero {
+        f32(2.0) * r_pair_sq
+    } else {
+        f32(3.0) * (r_pair_sq + max_sep * max_sep)
+    }
+    if tw_lsq > reject_sq { return false }
+
+    (a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z) := quat_basis9(&xf_a.rot)
+    (b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z) := quat_basis9(&xf_b.rot)
+
+    tx := dot3(twx, twy, twz, a0x, a0y, a0z)
+    ty := dot3(twx, twy, twz, a1x, a1y, a1z)
+    tz := dot3(twx, twy, twz, a2x, a2y, a2z)
+
+    r00 := dot3(a0x, a0y, a0z, b0x, b0y, b0z)
+    r01 := dot3(a0x, a0y, a0z, b1x, b1y, b1z)
+    r02 := dot3(a0x, a0y, a0z, b2x, b2y, b2z)
+    r10 := dot3(a1x, a1y, a1z, b0x, b0y, b0z)
+    r11 := dot3(a1x, a1y, a1z, b1x, b1y, b1z)
+    r12 := dot3(a1x, a1y, a1z, b2x, b2y, b2z)
+    r20 := dot3(a2x, a2y, a2z, b0x, b0y, b0z)
+    r21 := dot3(a2x, a2y, a2z, b1x, b1y, b1z)
+    r22 := dot3(a2x, a2y, a2z, b2x, b2y, b2z)
+
+    ar00 := r00.abs(); ar01 := r01.abs(); ar02 := r02.abs()
+    ar10 := r10.abs(); ar11 := r11.abs(); ar12 := r12.abs()
+    ar20 := r20.abs(); ar21 := r21.abs(); ar22 := r22.abs()
+
+    // Axes 0..2: A's face normals.
+    mut best_face_sep := tx.abs() - (hax + hbx * ar00 + hby * ar01 + hbz * ar02)
+    if best_face_sep > max_sep { return false }
+    mut best_face_axis := 0
+
+    sep1 := ty.abs() - (hay + hbx * ar10 + hby * ar11 + hbz * ar12)
+    if sep1 > max_sep { return false }
+    if sep1 > best_face_sep { best_face_sep = sep1; best_face_axis = 1 }
+
+    sep2 := tz.abs() - (haz + hbx * ar20 + hby * ar21 + hbz * ar22)
+    if sep2 > max_sep { return false }
+    if sep2 > best_face_sep { best_face_sep = sep2; best_face_axis = 2 }
+
+    // Axes 3..5: B's face normals (with slight hysteresis favoring box A to avoid ref-face flicker).
+    face_b_thresh := best_face_sep + f32(0.01) * best_face_sep.abs() + f32(1.0e-4)
+    tb0 := tx * r00 + ty * r10 + tz * r20
+    sep3 := tb0.abs() - (hax * ar00 + hay * ar10 + haz * ar20 + hbx)
+    if sep3 > max_sep { return false }
+    if sep3 > face_b_thresh && sep3 > best_face_sep { best_face_sep = sep3; best_face_axis = 3 }
+
+    tb1 := tx * r01 + ty * r11 + tz * r21
+    sep4 := tb1.abs() - (hax * ar01 + hay * ar11 + haz * ar21 + hby)
+    if sep4 > max_sep { return false }
+    if sep4 > face_b_thresh && sep4 > best_face_sep { best_face_sep = sep4; best_face_axis = 4 }
+
+    tb2 := tx * r02 + ty * r12 + tz * r22
+    sep5 := tb2.abs() - (hax * ar02 + hay * ar12 + haz * ar22 + hbz)
+    if sep5 > max_sep { return false }
+    if sep5 > face_b_thresh && sep5 > best_face_sep { best_face_sep = sep5; best_face_axis = 5 }
+
+    // Skip all 9 edge-cross SAT checks when boxes are aligned within min_lsq (1 - r^2 < 1e-4).
+    // Face-axis bias (Gregorius / Box3D / Jolt): seed best_edge_sep at face_thresh so only a
+    // strictly winning edge axis ever sets best_edge_axis >= 0.
+    face_thresh := best_face_sep + f32(0.05) * best_face_sep.abs() + f32(0.001)
+    mut best_edge_sep := face_thresh
+    mut best_edge_axis := -1
+    if ar00 < f32(0.99995) || ar11 < f32(0.99995) || ar22 < f32(0.99995) {
+        eps_r := f32(1.0e-6)
+        min_lsq := f32(1.0e-4)
+        one := f32(1.0)
+        eps_pad_a := (hay + haz) * eps_r
+
+        mut lsq := r20 * r20 + r10 * r10
+        if lsq > min_lsq {
+            t_e := (tz * r10 - ty * r20).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hay * ar20 + haz * ar10
+            rb := hby * ar02 + hbz * ar01
+            if (t_e - (ra + rb + (hay + haz + hby + hbz) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 6 }
+        }
+        lsq = r21 * r21 + r11 * r11
+        if lsq > min_lsq {
+            t_e := (tz * r11 - ty * r21).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hay * ar21 + haz * ar11
+            rb := hbx * ar02 + hbz * ar00
+            if (t_e - (ra + rb + eps_pad_a + (hbx + hbz) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 7 }
+        }
+        lsq = r22 * r22 + r12 * r12
+        if lsq > min_lsq {
+            t_e := (tz * r12 - ty * r22).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hay * ar22 + haz * ar12
+            rb := hbx * ar01 + hby * ar00
+            if (t_e - (ra + rb + eps_pad_a + (hbx + hby) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 8 }
+        }
+        lsq = r20 * r20 + r00 * r00
+        if lsq > min_lsq {
+            t_e := (tx * r20 - tz * r00).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hax * ar20 + haz * ar00
+            rb := hby * ar12 + hbz * ar11
+            if (t_e - (ra + rb + (hax + haz + hby + hbz) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 9 }
+        }
+        lsq = r21 * r21 + r01 * r01
+        if lsq > min_lsq {
+            t_e := (tx * r21 - tz * r01).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hax * ar21 + haz * ar01
+            rb := hbx * ar12 + hbz * ar10
+            if (t_e - (ra + rb + (hax + haz + hbx + hbz) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 10 }
+        }
+        lsq = r22 * r22 + r02 * r02
+        if lsq > min_lsq {
+            t_e := (tx * r22 - tz * r02).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hax * ar22 + haz * ar02
+            rb := hbx * ar11 + hby * ar10
+            if (t_e - (ra + rb + (hax + haz + hbx + hby) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 11 }
+        }
+        lsq = r10 * r10 + r00 * r00
+        if lsq > min_lsq {
+            t_e := (ty * r00 - tx * r10).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hax * ar10 + hay * ar00
+            rb := hby * ar22 + hbz * ar21
+            if (t_e - (ra + rb + (hax + hay + hby + hbz) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 12 }
+        }
+        lsq = r11 * r11 + r01 * r01
+        if lsq > min_lsq {
+            t_e := (ty * r01 - tx * r11).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hax * ar11 + hay * ar01
+            rb := hbx * ar22 + hbz * ar20
+            if (t_e - (ra + rb + (hax + hay + hbx + hbz) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 13 }
+        }
+        lsq = r12 * r12 + r02 * r02
+        if lsq > min_lsq {
+            t_e := (ty * r02 - tx * r12).abs()
+            inv_l := one / lsq.sqrt()
+            ra := hax * ar12 + hay * ar02
+            rb := hbx * ar21 + hby * ar20
+            if (t_e - (ra + rb + (hax + hay + hbx + hby) * eps_r)) * inv_l > max_sep { return false }
+            sep_e := (t_e - (ra + rb)) * inv_l
+            if sep_e > best_edge_sep { best_edge_sep = sep_e; best_edge_axis = 14 }
+        }
+    }
+
+    if best_edge_axis >= 0 {
+        return collide_box_box_edge_contact(out, shape_a, xf_a, shape_b, xf_b, best_edge_axis, max_sep)
+    }
+
+    // ---- Face - Face contact (reuses r00..r22 directly; zero redundant column dot products!) ----
+    flip_ref := best_face_axis >= 3
+    ref_axis := if flip_ref { best_face_axis - 3 } else { best_face_axis }
+
+    rpx := if flip_ref { pbx } else { pax }
+    rpy := if flip_ref { pby } else { pay }
+    rpz := if flip_ref { pbz } else { paz }
+    ipx := if flip_ref { pax } else { pbx }
+    ipy := if flip_ref { pay } else { pby }
+    ipz := if flip_ref { paz } else { pbz }
+    rhx := if flip_ref { hbx } else { hax }
+    rhy := if flip_ref { hby } else { hay }
+    rhz := if flip_ref { hbz } else { haz }
+    ihx := if flip_ref { hax } else { hbx }
+    ihy := if flip_ref { hay } else { hby }
+    ihz := if flip_ref { haz } else { hbz }
+
+    r0x := if flip_ref { b0x } else { a0x }; r0y := if flip_ref { b0y } else { a0y }; r0z := if flip_ref { b0z } else { a0z }
+    r1x := if flip_ref { b1x } else { a1x }; r1y := if flip_ref { b1y } else { a1y }; r1z := if flip_ref { b1z } else { a1z }
+    r2x := if flip_ref { b2x } else { a2x }; r2y := if flip_ref { b2y } else { a2y }; r2z := if flip_ref { b2z } else { a2z }
+    i0x := if flip_ref { a0x } else { b0x }; i0y := if flip_ref { a0y } else { b0y }; i0z := if flip_ref { a0z } else { b0z }
+    i1x := if flip_ref { a1x } else { b1x }; i1y := if flip_ref { a1y } else { b1y }; i1z := if flip_ref { a1z } else { b1z }
+    i2x := if flip_ref { a2x } else { b2x }; i2y := if flip_ref { a2y } else { b2y }; i2z := if flip_ref { a2z } else { b2z }
+
+    // m_ij = dot(r_i, i_j): r if !flip_ref, transpose(r) if flip_ref.
+    m00 := r00; m01 := if flip_ref { r10 } else { r01 }; m02 := if flip_ref { r20 } else { r02 }
+    m10 := if flip_ref { r01 } else { r10 }; m11 := r11; m12 := if flip_ref { r21 } else { r12 }
+    m20 := if flip_ref { r02 } else { r20 }; m21 := if flip_ref { r12 } else { r21 }; m22 := r22
+
+    ref_t_pos := if flip_ref {
+        -pick_comp3(tb0, tb1, tb2, ref_axis)
+    } else {
+        pick_comp3(tx, ty, tz, ref_axis)
+    }
+    ref_pos_sign := ref_t_pos >= zero
+    s_rn := if ref_pos_sign { f32(1.0) } else { f32(-1.0) }
+    (rn0x, rn0y, rn0z) := pick_axis9(r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, ref_axis)
+    nrx := rn0x * s_rn; nry := rn0y * s_rn; nrz := rn0z * s_rn
+    nx := if flip_ref { -nrx } else { nrx }
+    ny := if flip_ref { -nry } else { nry }
+    nz := if flip_ref { -nrz } else { nrz }
+
+    ru_idx := (ref_axis + 1) % 3
+    rv_idx := (ref_axis + 2) % 3
+    (s1x, s1y, s1z) := pick_axis9(r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, ru_idx)
+    (s2x, s2y, s2z) := pick_axis9(r0x, r0y, r0z, r1x, r1y, r1z, r2x, r2y, r2z, rv_idx)
+    s1_ext := pick_comp3(rhx, rhy, rhz, ru_idx)
+    s2_ext := pick_comp3(rhx, rhy, rhz, rv_idx)
+    ref_ext := pick_comp3(rhx, rhy, rhz, ref_axis)
+    rcx := rpx + nrx * ref_ext; rcy := rpy + nry * ref_ext; rcz := rpz + nrz * ref_ext
+
+    // Extract rows of m = dot(r_row, i_col) for ref, ru, rv (zero dot products!).
+    (rr0, rr1, rr2) := pick_axis9(m00, m01, m02, m10, m11, m12, m20, m21, m22, ref_axis)
+    (su0, su1, su2) := pick_axis9(m00, m01, m02, m10, m11, m12, m20, m21, m22, ru_idx)
+    (sv0, sv1, sv2) := pick_axis9(m00, m01, m02, m10, m11, m12, m20, m21, m22, rv_idx)
+
+    d0 := rr0 * s_rn; d1 := rr1 * s_rn; d2 := rr2 * s_rn
+    mut inc_axis := 0
+    mut max_ad := d0.abs()
+    mut inc_d := d0
+    if d1.abs() > max_ad { max_ad = d1.abs(); inc_axis = 1; inc_d = d1 }
+    if d2.abs() > max_ad { inc_axis = 2; inc_d = d2 }
+    inc_pos_sign := inc_d <= zero
+    s_in := if inc_pos_sign { f32(1.0) } else { f32(-1.0) }
+    (in0x, in0y, in0z) := pick_axis9(i0x, i0y, i0z, i1x, i1y, i1z, i2x, i2y, i2z, inc_axis)
+    inc_ext := pick_comp3(ihx, ihy, ihz, inc_axis)
+    ic_sgn := inc_ext * s_in
+    icx := ipx + in0x * ic_sgn; icy := ipy + in0y * ic_sgn; icz := ipz + in0z * ic_sgn
+
+    iu_idx := (inc_axis + 1) % 3
+    iv_idx := (inc_axis + 2) % 3
+    (iux, iuy, iuz) := pick_axis9(i0x, i0y, i0z, i1x, i1y, i1z, i2x, i2y, i2z, iu_idx)
+    (ivx, ivy, ivz) := pick_axis9(i0x, i0y, i0z, i1x, i1y, i1z, i2x, i2y, i2z, iv_idx)
+    hu_i := pick_comp3(ihx, ihy, ihz, iu_idx)
+    hv_i := pick_comp3(ihx, ihy, ihz, iv_idx)
+    eux := iux * hu_i; euy := iuy * hu_i; euz := iuz * hu_i
+    evx := ivx * hv_i; evy := ivy * hv_i; evz := ivz * hv_i
+
+    ref_face_id := u32(ref_axis * 2) + (if ref_pos_sign { u32(0) } else { u32(1) })
+    inc_face_id := u32(inc_axis * 2) + (if inc_pos_sign { u32(0) } else { u32(1) })
+    base_feat := FEAT_BOX_BOX_FACE
+        .bit_or(if flip_ref { u32(1).shl(u32(14)) } else { u32(0) })
+        .bit_or(ref_face_id.shl(u32(11)))
+        .bit_or(inc_face_id.shl(u32(8)))
+    clip_eps := fmin(f32(2.0e-4), fmin(s1_ext, s2_ext) * f32(0.01))
+
+    // Fast Path 1: entire incident face fits inside reference face (+clip_eps).
+    dcx := icx - rcx; dcy := icy - rcy; dcz := icz - rcz
+    du_c := dot3(dcx, dcy, dcz, s1x, s1y, s1z)
+    dv_c := dot3(dcx, dcy, dcz, s2x, s2y, s2z)
+    dot_u1 := pick_comp3(su0, su1, su2, iu_idx)
+    s1_iv := pick_comp3(su0, su1, su2, iv_idx)
+    s2_iu := pick_comp3(sv0, sv1, sv2, iu_idx)
+    dot_v2 := pick_comp3(sv0, sv1, sv2, iv_idx)
+    du_e1 := dot_u1 * hu_i
+    du_e2 := s1_iv * hv_i
+    dv_e1 := s2_iu * hu_i
+    dv_e2 := dot_v2 * hv_i
+    if du_c.abs() + du_e1.abs() + du_e2.abs() <= s1_ext + clip_eps &&
+        dv_c.abs() + dv_e1.abs() + dv_e2.abs() <= s2_ext + clip_eps
+    {
+        set_manifold_basis(out, nx, ny, nz)
+        ref_loc_n := if ref_pos_sign { ref_ext } else { -ref_ext }
+        sep_base := dot3(dcx, dcy, dcz, nrx, nry, nrz)
+        sep_u := pick_comp3(d0, d1, d2, iu_idx) * hu_i
+        sep_v := pick_comp3(d0, d1, d2, iv_idx) * hv_i
+        mut count := usize(0)
+        mut max_pen := f32(-3.4e38)
+        for c in 0..4 {
+            su := if c == 1 || c == 2 { f32(1.0) } else { f32(-1.0) }
+            sv := if c >= 2 { f32(1.0) } else { f32(-1.0) }
+            sep_c := sep_base + sep_u * su + sep_v * sv
+            if is_fin(sep_c) && sep_c <= max_sep {
+                p := -sep_c
+                if p > max_pen { max_pen = p }
+                pix := icx + eux * su + evx * sv
+                piy := icy + euy * su + evy * sv
+                piz := icz + euz * su + evz * sv
+                prx := pix + nrx * p; pry := piy + nry * p; prz := piz + nrz * p
+                ru := du_c + du_e1 * su + du_e2 * sv
+                rv := dv_c + dv_e1 * su + dv_e2 * sv
+                lrx := if ref_axis == 0 { ref_loc_n } else if ru_idx == 0 { ru } else { rv }
+                lry := if ref_axis == 1 { ref_loc_n } else if ru_idx == 1 { ru } else { rv }
+                lrz := if ref_axis == 2 { ref_loc_n } else if ru_idx == 2 { ru } else { rv }
+                lu := su * hu_i
+                lv := sv * hv_i
+                lix := if inc_axis == 0 { ic_sgn } else if iu_idx == 0 { lu } else { lv }
+                liy := if inc_axis == 1 { ic_sgn } else if iu_idx == 1 { lu } else { lv }
+                liz := if inc_axis == 2 { ic_sgn } else if iu_idx == 2 { lu } else { lv }
+                ef := if c == 0 { u32(0x03) } else if c == 1 { u32(0x10) } else if c == 2 { u32(0x21) } else { u32(0x32) }
+                if flip_ref {
+                    write_contact(out, count, pix, piy, piz, prx, pry, prz, lix, liy, liz, lrx, lry, lrz, nx, ny, nz, p, base_feat.bit_or(ef))
+                } else {
+                    write_contact(out, count, prx, pry, prz, pix, piy, piz, lrx, lry, lrz, lix, liy, liz, nx, ny, nz, p, base_feat.bit_or(ef))
+                }
+                count = count + usize(1)
+            }
+        }
+        if count == usize(0) { return false }
+        out.count = u32(count)
+        if max_pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+        return true
+    }
+
+    // Fast Path 2: near-aligned faces whose rotated corners differ from the axis-aligned rect by <= clip_eps.
+    if inc_d.abs() > f32(0.9998) && dot_u1.abs() > f32(0.9998) && dot_v2.abs() > f32(0.9998) &&
+        du_e2.abs() <= clip_eps && dv_e1.abs() <= clip_eps &&
+        (hu_i - du_e1.abs()) <= clip_eps && (hv_i - dv_e2.abs()) <= clip_eps
+    {
+        denom := inc_d * s_in
+        if denom.abs() > f32(0.5) {
+            inv_den := f32(-1.0) / denom
+            sgn_u := dot_u1 >= zero
+            sgn_v := dot_v2 >= zero
+
+            mut u_lo := du_c - hu_i
+            mut u_hi := du_c + hu_i
+            mut e_ul := if sgn_u { u32(3) } else { u32(1) }
+            mut e_uh := if sgn_u { u32(1) } else { u32(3) }
+            if u_lo < -s1_ext - clip_eps { u_lo = -s1_ext; e_ul = u32(5) }
+            if u_hi > s1_ext + clip_eps { u_hi = s1_ext; e_uh = u32(4) }
+
+            mut v_lo := dv_c - hv_i
+            mut v_hi := dv_c + hv_i
+            mut e_vl := if sgn_v { u32(0) } else { u32(2) }
+            mut e_vh := if sgn_v { u32(2) } else { u32(0) }
+            if v_lo < -s2_ext - clip_eps { v_lo = -s2_ext; e_vl = u32(7) }
+            if v_hi > s2_ext + clip_eps { v_hi = s2_ext; e_vh = u32(6) }
+
+            if u_lo <= u_hi + clip_eps && v_lo <= v_hi + clip_eps {
+                set_manifold_basis(out, nx, ny, nz)
+                mut count := usize(0)
+                mut max_pen := f32(-3.4e38)
+                has_u := u_hi - u_lo > f32(1.0e-5)
+                has_v := v_hi - v_lo > f32(1.0e-5)
+                inx := in0x * s_in; iny := in0y * s_in; inz := in0z * s_in
+                base_d := -dot3(dcx, dcy, dcz, inx, iny, inz)
+                du_n := pick_comp3(su0, su1, su2, inc_axis) * s_in
+                dv_n := pick_comp3(sv0, sv1, sv2, inc_axis) * s_in
+                ref_loc_n := if ref_pos_sign { ref_ext } else { -ref_ext }
+                d_iu := -dot3(dcx, dcy, dcz, iux, iuy, iuz)
+                d_iv := -dot3(dcx, dcy, dcz, ivx, ivy, ivz)
+                s1_iu := dot_u1
+                nr_iu := pick_comp3(d0, d1, d2, iu_idx)
+                s2_iv := dot_v2
+                nr_iv := pick_comp3(d0, d1, d2, iv_idx)
+
+                for c in 0..4 {
+                    if c == 1 && !has_u { continue }
+                    if c == 2 && !(has_u && has_v) { continue }
+                    if c == 3 && !has_v { continue }
+                    uc := if c == 1 || c == 2 { u_hi } else { u_lo }
+                    vc := if c >= 2 { v_hi } else { v_lo }
+                    sep_c := (base_d + du_n * uc + dv_n * vc) * inv_den
+                    if is_fin(sep_c) && sep_c <= max_sep {
+                        p := -sep_c
+                        if p > max_pen { max_pen = p }
+                        prx := rcx + s1x * uc + s2x * vc
+                        pry := rcy + s1y * uc + s2y * vc
+                        prz := rcz + s1z * uc + s2z * vc
+                        pix := prx + nrx * sep_c
+                        piy := pry + nry * sep_c
+                        piz := prz + nrz * sep_c
+                        lrx := if ref_axis == 0 { ref_loc_n } else if ru_idx == 0 { uc } else { vc }
+                        lry := if ref_axis == 1 { ref_loc_n } else if ru_idx == 1 { uc } else { vc }
+                        lrz := if ref_axis == 2 { ref_loc_n } else if ru_idx == 2 { uc } else { vc }
+                        iu_c := d_iu + s1_iu * uc + s2_iu * vc + nr_iu * sep_c
+                        iv_c := d_iv + s1_iv * uc + s2_iv * vc + nr_iv * sep_c
+                        lix := if inc_axis == 0 { ic_sgn } else if iu_idx == 0 { iu_c } else { iv_c }
+                        liy := if inc_axis == 1 { ic_sgn } else if iu_idx == 1 { iu_c } else { iv_c }
+                        liz := if inc_axis == 2 { ic_sgn } else if iu_idx == 2 { iu_c } else { iv_c }
+                        ef := if c == 0 {
+                            e_ul.bit_or(e_vl.shl(u32(4)))
+                        } else if c == 1 {
+                            e_vl.bit_or(e_uh.shl(u32(4)))
+                        } else if c == 2 {
+                            e_uh.bit_or(e_vh.shl(u32(4)))
+                        } else {
+                            e_vh.bit_or(e_ul.shl(u32(4)))
+                        }
+                        if flip_ref {
+                            write_contact(out, count, pix, piy, piz, prx, pry, prz, lix, liy, liz, lrx, lry, lrz, nx, ny, nz, p, base_feat.bit_or(ef))
+                        } else {
+                            write_contact(out, count, prx, pry, prz, pix, piy, piz, lrx, lry, lrz, lix, liy, liz, nx, ny, nz, p, base_feat.bit_or(ef))
+                        }
+                        count = count + usize(1)
+                    }
+                }
+                if count == usize(0) { return false }
+                out.count = u32(count)
+                if max_pen < zero { out.flags = MANIFOLD_FLAG_SPECULATIVE }
+                return true
+            }
+            return false
+        }
+    }
+
+    packed_axes := (if flip_ref { u32(1) } else { u32(0) })
+        .bit_or(u32(ref_axis).shl(u32(1)))
+        .bit_or(if ref_pos_sign { u32(8) } else { u32(0) })
+        .bit_or(u32(inc_axis).shl(u32(4)))
+        .bit_or(if inc_pos_sign { u32(64) } else { u32(0) })
+    mut bases: [f32; 18] = [
+        a0x, a0y, a0z, a1x, a1y, a1z, a2x, a2y, a2z,
+        b0x, b0y, b0z, b1x, b1y, b1z, b2x, b2y, b2z,
+    ]
+    collide_box_box_clip_general(out, bases.as_ptr().cast_mut(), shape_a, xf_a, shape_b, xf_b, packed_axes, max_sep, clip_eps)
+}
+
+// ---- Symmetric Analytic Dispatcher ----
+
+// Collides two analytic shapes; ConvexHull pairs return false (handled by kraft.convex).
+@thread_safe
+pub fn collide_shapes(
+    shape_a: &Shape,
+    xf_a: &Transform,
+    shape_b: &Shape,
+    xf_b: &Transform,
+    spec_dist: f32,
+    out: &mut ContactManifold,
+) -> bool {
+    ka := shape_a.kind_u8()
+    kb := shape_b.kind_u8()
+    if ka == SHAPE_CONVEX_HULL || kb == SHAPE_CONVEX_HULL {
+        clear_manifold(out)
+        return false
+    }
+
+    if ka == SHAPE_SPHERE {
+        if kb == SHAPE_SPHERE { return collide_sphere_sphere(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+        if kb == SHAPE_PLANE { return collide_sphere_plane(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+        if kb == SHAPE_BOX { return collide_sphere_box(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+        if kb == SHAPE_CAPSULE { return collide_sphere_capsule(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+    } else if ka == SHAPE_BOX {
+        if kb == SHAPE_SPHERE {
+            if collide_sphere_box(shape_b, xf_b, shape_a, xf_a, spec_dist, out) { flip_manifold_fast(out); return true }
+            return false
+        }
+        if kb == SHAPE_BOX { return collide_box_box(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+        if kb == SHAPE_CAPSULE {
+            if collide_capsule_box(shape_b, xf_b, shape_a, xf_a, spec_dist, out) { flip_manifold_fast(out); return true }
+            return false
+        }
+        if kb == SHAPE_PLANE { return collide_box_plane(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+    } else if ka == SHAPE_CAPSULE {
+        if kb == SHAPE_SPHERE {
+            if collide_sphere_capsule(shape_b, xf_b, shape_a, xf_a, spec_dist, out) { flip_manifold_fast(out); return true }
+            return false
+        }
+        if kb == SHAPE_BOX { return collide_capsule_box(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+        if kb == SHAPE_CAPSULE { return collide_capsule_capsule(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+        if kb == SHAPE_PLANE { return collide_capsule_plane(shape_a, xf_a, shape_b, xf_b, spec_dist, out) }
+    } else if ka == SHAPE_PLANE {
+        if kb == SHAPE_SPHERE {
+            if collide_sphere_plane(shape_b, xf_b, shape_a, xf_a, spec_dist, out) { flip_manifold_fast(out); return true }
+            return false
+        }
+        if kb == SHAPE_BOX {
+            if collide_box_plane(shape_b, xf_b, shape_a, xf_a, spec_dist, out) { flip_manifold_fast(out); return true }
+            return false
+        }
+        if kb == SHAPE_CAPSULE {
+            if collide_capsule_plane(shape_b, xf_b, shape_a, xf_a, spec_dist, out) { flip_manifold_fast(out); return true }
+            return false
+        }
+    }
+
+    clear_manifold(out)
+    false
+}

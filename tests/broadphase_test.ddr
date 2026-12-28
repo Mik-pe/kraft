@@ -1,0 +1,1003 @@
+capability unsafe
+
+import prick.geom.Aabb
+import prick.vec.Vec3
+import ..src.broadphase.{
+    Broadphase,
+    F_MAX_X,
+    F_MAX_Y,
+    F_MAX_Z,
+    F_MIN_X,
+    F_MIN_Y,
+    F_MIN_Z,
+    META_LEAF,
+    NODE_NULL,
+    N_WORDS,
+    QBVH_CHILD,
+    QBVH_MAX_X,
+    QBVH_MAX_Y,
+    QBVH_MAX_Z,
+    QBVH_META,
+    QBVH_MIN_X,
+    QBVH_MIN_Y,
+    QBVH_MIN_Z,
+    QBVH_WORDS,
+    RayIter,
+    SapBroadphase,
+    W_C1_OR_USER,
+    W_META,
+}
+import ..src.types.BroadphasePair
+
+// Deterministic xorshift32 PRNG for reproducible random scene oracle tests.
+struct Rng {
+    state: u32,
+}
+
+impl Rng {
+    fn new(seed: u32) -> Rng { Rng { state: seed } }
+
+    fn next_u32(&mut self) -> u32 {
+        mut x := self.state
+        x = x.bit_xor(x.shl(13))
+        x = x.bit_xor(x.shr(17))
+        x = x.bit_xor(x.shl(5))
+        self.state = x
+        x
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        f32(self.next_u32().bit_and(u32(0x00FFFFFF))) / f32(16777216.0)
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+fn aabb_overlaps(a: &Aabb, b: &Aabb) -> bool {
+    a.min.x() <= b.max.x() && a.max.x() >= b.min.x() &&
+        a.min.y() <= b.max.y() && a.max.y() >= b.min.y() &&
+        a.min.z() <= b.max.z() && a.max.z() >= b.min.z()
+}
+
+fn sphere_overlaps_box(c: Vec3, r: f32, b: &Aabb) -> bool {
+    qx := c.x.clamp(b.min.x(), b.max.x())
+    qy := c.y.clamp(b.min.y(), b.max.y())
+    qz := c.z.clamp(b.min.z(), b.max.z())
+    dx := c.x - qx
+    dy := c.y - qy
+    dz := c.z - qz
+    dx * dx + dy * dy + dz * dz <= r * r
+}
+
+fn oracle_ray_aabb(o: Vec3, d: Vec3, max_t: f32, b: &Aabb) -> (bool, f32) {
+    mut tmin := f32(0.0)
+    mut tmax := max_t
+    if d.x.abs() <= f32(1.0e-12) {
+        if o.x < b.min.x() || o.x > b.max.x() { return (false, f32(0.0)) }
+    } else {
+        inv := f32(1.0) / d.x
+        t0 := (b.min.x() - o.x) * inv
+        t1 := (b.max.x() - o.x) * inv
+        tn := if t0 <= t1 { t0 } else { t1 }
+        tx := if t0 <= t1 { t1 } else { t0 }
+        if tn > tmin { tmin = tn }
+        if tx < tmax { tmax = tx }
+        if tmin > tmax { return (false, f32(0.0)) }
+    }
+    if d.y.abs() <= f32(1.0e-12) {
+        if o.y < b.min.y() || o.y > b.max.y() { return (false, f32(0.0)) }
+    } else {
+        inv := f32(1.0) / d.y
+        t0 := (b.min.y() - o.y) * inv
+        t1 := (b.max.y() - o.y) * inv
+        tn := if t0 <= t1 { t0 } else { t1 }
+        tx := if t0 <= t1 { t1 } else { t0 }
+        if tn > tmin { tmin = tn }
+        if tx < tmax { tmax = tx }
+        if tmin > tmax { return (false, f32(0.0)) }
+    }
+    if d.z.abs() <= f32(1.0e-12) {
+        if o.z < b.min.z() || o.z > b.max.z() { return (false, f32(0.0)) }
+    } else {
+        inv := f32(1.0) / d.z
+        t0 := (b.min.z() - o.z) * inv
+        t1 := (b.max.z() - o.z) * inv
+        tn := if t0 <= t1 { t0 } else { t1 }
+        tx := if t0 <= t1 { t1 } else { t0 }
+        if tn > tmin { tmin = tn }
+        if tx < tmax { tmax = tx }
+        if tmin > tmax { return (false, f32(0.0)) }
+    }
+    (true, tmin)
+}
+
+fn sort_pairs(pairs: &mut []BroadphasePair, n: usize) {
+    mut i := usize(1)
+    while i < n {
+        k := pairs[i]
+        mut j := i
+        while j > usize(0) {
+            prev := pairs[j - usize(1)]
+            if prev.a < k.a || (prev.a == k.a && prev.b <= k.b) { break }
+            pairs[j] = prev
+            j = j - usize(1)
+        }
+        pairs[j] = k
+        i = i + usize(1)
+    }
+}
+
+fn sort_u32s(arr: &mut []u32, n: usize) {
+    mut i := usize(1)
+    while i < n {
+        k := arr[i]
+        mut j := i
+        while j > usize(0) && arr[j - usize(1)] > k {
+            arr[j] = arr[j - usize(1)]
+            j = j - usize(1)
+        }
+        arr[j] = k
+        i = i + usize(1)
+    }
+}
+
+fn assert_pairs_match(
+    bp_pairs: &mut []BroadphasePair,
+    bp_n: usize,
+    oracle: &mut []BroadphasePair,
+    or_n: usize,
+) {
+    sort_pairs(bp_pairs, bp_n)
+    sort_pairs(oracle, or_n)
+    assert(bp_n == or_n)
+    mut i := usize(0)
+    while i < bp_n {
+        // Canonical order and zero duplicates.
+        assert(bp_pairs[i].a <= bp_pairs[i].b)
+        if i > usize(0) {
+            assert(bp_pairs[i].a != bp_pairs[i - usize(1)].a || bp_pairs[i].b != bp_pairs[i - usize(1)].b)
+        }
+        assert(bp_pairs[i].a == oracle[i].a && bp_pairs[i].b == oracle[i].b)
+        i = i + usize(1)
+    }
+}
+
+fn make_u32_buf(n: usize) -> []u32 {
+    mut buf: []u32 = []
+    mut i := usize(0)
+    while i < n {
+        buf.push(u32(0))
+        i = i + usize(1)
+    }
+    buf
+}
+
+@test fn broadphase_matches_oracle_random_scenes() {
+    mut rng := Rng::new(u32(0xC0FFEE01))
+    mut bp := Broadphase::with_capacity(f32(0.15), usize(128))
+    mut sap := SapBroadphase::with_capacity(f32(0.15), usize(128))
+    n := usize(90)
+    mut proxy_ids: []u32 = []
+    mut sap_ids: []u32 = []
+    mut user_ids: []u32 = []
+    mut is_stat: []bool = []
+    mut is_act: []bool = []
+    mut tight: []Aabb = []
+
+    mut i := usize(0)
+    while i < n {
+        cx := rng.range(f32(-8.0), f32(8.0))
+        cy := rng.range(f32(-8.0), f32(8.0))
+        cz := rng.range(f32(-8.0), f32(8.0))
+        hx := rng.range(f32(0.3), f32(1.4))
+        hy := rng.range(f32(0.3), f32(1.4))
+        hz := rng.range(f32(0.3), f32(1.4))
+        b := Aabb::from_vec3(Vec3::new(cx - hx, cy - hy, cz - hz), Vec3::new(cx + hx, cy + hy, cz + hz))
+        st := (i % usize(4)) == usize(0)
+        uid := u32(100 + i)
+        pid := bp.insert(uid, b, st)
+        sid := sap.insert(uid, b, st)
+        act := !st && (i % usize(3)) != usize(0)
+        if !st {
+            bp.set_active(pid, act)
+            sap.set_active(sid, act)
+        }
+        proxy_ids.push(pid)
+        sap_ids.push(sid)
+        user_ids.push(uid)
+        is_stat.push(st)
+        is_act.push(act)
+        tight.push(b)
+        i = i + usize(1)
+    }
+
+    // Exercise updates across several frames including fat-AABB hits and misses.
+    mut step := usize(0)
+    while step < usize(5) {
+        if step > usize(0) {
+            i = usize(0)
+            while i < n {
+                if !is_stat[i] {
+                    dx := rng.range(f32(-0.5), f32(0.5))
+                    dy := rng.range(f32(-0.5), f32(0.5))
+                    dz := rng.range(f32(-0.5), f32(0.5))
+                    d := Vec3::new(dx, dy, dz)
+                    old := tight[i]
+                    nb := Aabb::from_vec3(
+                        Vec3::new(old.min.x() + dx, old.min.y() + dy, old.min.z() + dz),
+                        Vec3::new(old.max.x() + dx, old.max.y() + dy, old.max.z() + dz),
+                    )
+                    tight[i] = nb
+                    _ := bp.update(proxy_ids[i], nb, d)
+                    _ := sap.update(sap_ids[i], nb, d)
+                    if (step + i) % usize(7) == usize(0) {
+                        na := !is_act[i]
+                        is_act[i] = na
+                        bp.set_active(proxy_ids[i], na)
+                        sap.set_active(sap_ids[i], na)
+                    }
+                }
+                i = i + usize(1)
+            }
+        }
+        if step == usize(2) {
+            bp.optimize_static()
+            bp.optimize_dynamic()
+        }
+
+        // Gather fat-AABB oracle pairs.
+        mut oracle: []BroadphasePair = []
+        i = usize(0)
+        while i < n {
+            fi := bp.get_fat_aabb(proxy_ids[i])
+            mut j := i + usize(1)
+            while j < n {
+                both_static := is_stat[i] && is_stat[j]
+                any_active := is_act[i] || is_act[j]
+                if !both_static && any_active {
+                    fj := bp.get_fat_aabb(proxy_ids[j])
+                    if aabb_overlaps(&fi, &fj) {
+                        oracle.push(BroadphasePair::canonical(user_ids[i], user_ids[j]))
+                    }
+                }
+                j = j + usize(1)
+            }
+            i = i + usize(1)
+        }
+
+        bp_n := bp.compute_pairs()
+        mut bp_pairs: []BroadphasePair = []
+        i = usize(0)
+        while i < bp_n {
+            bp_pairs.push(bp.pair_at(i))
+            i = i + usize(1)
+        }
+        assert_pairs_match(&mut bp_pairs, bp_n, &mut oracle, usize(oracle.len))
+
+        // Every tight overlap must be present in Broadphase output.
+        i = usize(0)
+        while i < n {
+            mut j := i + usize(1)
+            while j < n {
+                if !(is_stat[i] && is_stat[j]) && (is_act[i] || is_act[j]) && aabb_overlaps(&tight[i], &tight[j]) {
+                    want := BroadphasePair::canonical(user_ids[i], user_ids[j])
+                    mut found := false
+                    mut k := usize(0)
+                    while k < bp_n {
+                        if bp_pairs[k].a == want.a && bp_pairs[k].b == want.b {
+                            found = true
+                            break
+                        }
+                        k = k + usize(1)
+                    }
+                    assert(found)
+                }
+                j = j + usize(1)
+            }
+            i = i + usize(1)
+        }
+
+        // SAP must also match its own fat-AABB superset of tight overlaps.
+        sap_n := sap.compute_pairs()
+        mut sap_pairs: []BroadphasePair = []
+        i = usize(0)
+        while i < sap_n {
+            sap_pairs.push(sap.pair_at(i))
+            i = i + usize(1)
+        }
+        sort_pairs(&mut sap_pairs, sap_n)
+        i = usize(0)
+        while i < n {
+            mut j := i + usize(1)
+            while j < n {
+                if !(is_stat[i] && is_stat[j]) && (is_act[i] || is_act[j]) && aabb_overlaps(&tight[i], &tight[j]) {
+                    want := BroadphasePair::canonical(user_ids[i], user_ids[j])
+                    mut found := false
+                    mut k := usize(0)
+                    while k < sap_n {
+                        if sap_pairs[k].a == want.a && sap_pairs[k].b == want.b {
+                            found = true
+                            break
+                        }
+                        k = k + usize(1)
+                    }
+                    assert(found)
+                }
+                j = j + usize(1)
+            }
+            i = i + usize(1)
+        }
+
+        step = step + usize(1)
+    }
+}
+
+@test fn broadphase_fat_aabb_update_remove_and_reuse() {
+    mut bp := Broadphase::new(f32(0.5))
+    b0 := Aabb::from_vec3(Vec3::new(f32(-1.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(1.0), f32(1.0), f32(1.0)))
+    p0 := bp.insert(u32(10), b0, false)
+    assert(bp.is_valid_proxy(p0))
+    assert(bp.proxy_count() == usize(1))
+
+    // Small move inside fat AABB should skip rebuild and return false.
+    b1 := Aabb::from_vec3(Vec3::new(f32(-0.8), f32(-0.8), f32(-0.8)), Vec3::new(f32(1.2), f32(1.2), f32(1.2)))
+    assert(!bp.update(p0, b1, Vec3::new(f32(0.2), f32(0.2), f32(0.2))))
+
+    // Large move outside fat AABB must rebuild and expand with displacement prediction.
+    b2 := Aabb::from_vec3(Vec3::new(f32(5.0), f32(0.0), f32(0.0)), Vec3::new(f32(7.0), f32(2.0), f32(2.0)))
+    assert(bp.update(p0, b2, Vec3::new(f32(1.0), f32(0.0), f32(0.0))))
+    fat := bp.get_fat_aabb(p0)
+    // Expected max.x = 7.0 + margin(0.5) + 4*disp(4.0) = 11.5
+    assert((fat.max.x() - f32(11.5)).abs() < f32(1.0e-4))
+    assert((fat.min.x() - f32(4.5)).abs() < f32(1.0e-4))
+
+    // Remove and reuse proxy slot.
+    bp.remove(p0)
+    assert(!bp.is_valid_proxy(p0))
+    assert(bp.proxy_count() == usize(0))
+    // Double remove & update of invalid proxy are safe no-ops.
+    bp.remove(p0)
+    assert(!bp.update(p0, b0, Vec3::zero()))
+    assert(bp.compute_pairs() == usize(0))
+
+    p1 := bp.insert(u32(42), b0, false)
+    assert(p1 == p0)
+    assert(bp.get_user_id(p1) == u32(42))
+    assert(bp.proxy_count() == usize(1))
+}
+
+@test fn broadphase_static_and_sleep_skipping() {
+    mut bp := Broadphase::new(f32(0.05))
+    unit := Aabb::from_vec3(Vec3::new(f32(-1.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(1.0), f32(1.0), f32(1.0)))
+    s0 := bp.insert(u32(1), unit, true)
+    s1 := bp.insert(u32(2), unit, true)
+    assert(bp.is_static(s0) && bp.is_static(s1))
+    // Static-vs-static produces 0 pairs.
+    assert(bp.compute_pairs() == usize(0))
+
+    // Add two overlapping dynamics and sleep both.
+    d0 := bp.insert(u32(3), unit, false)
+    d1 := bp.insert(u32(4), unit, false)
+    assert(bp.compute_pairs() == usize(5)) // (3,4) + (3,1),(3,2),(4,1),(4,2)
+
+    bp.set_active(d0, false)
+    bp.set_active(d1, false)
+    assert(bp.compute_pairs() == usize(0))
+
+    // Wake only d0: must emit (d0, d1), (d0, s0), (d0, s1) = 3 pairs, NOT (d1, s0) or (d1, s1)!
+    bp.set_active(d0, true)
+    assert(bp.compute_pairs() == usize(3))
+}
+
+@test fn broadphase_queries_aabb_sphere_and_ray_sorted() {
+    mut rng := Rng::new(u32(0x12345678))
+    mut bp := Broadphase::new(f32(0.2))
+    mut boxes: []Aabb = []
+    n := usize(64)
+    mut i := usize(0)
+    while i < n {
+        cx := rng.range(f32(-10.0), f32(10.0))
+        cy := rng.range(f32(-10.0), f32(10.0))
+        cz := rng.range(f32(-10.0), f32(10.0))
+        hx := rng.range(f32(0.4), f32(1.5))
+        hy := rng.range(f32(0.4), f32(1.5))
+        hz := rng.range(f32(0.4), f32(1.5))
+        b := Aabb::from_vec3(Vec3::new(cx - hx, cy - hy, cz - hz), Vec3::new(cx + hx, cy + hy, cz + hz))
+        _ := bp.insert(u32(i), b, (i % usize(2)) == usize(0))
+        boxes.push(b)
+        i = i + usize(1)
+    }
+
+    // query_aabb vs oracle
+    qa := Aabb::from_vec3(Vec3::new(f32(-2.0), f32(-2.0), f32(-2.0)), Vec3::new(f32(3.0), f32(3.0), f32(3.0)))
+    mut out_aabb := make_u32_buf(usize(128))
+    got_a := bp.query_aabb(&qa, &mut out_aabb)
+    mut exp_a: []u32 = []
+    i = usize(0)
+    while i < n {
+        if aabb_overlaps(&qa, &boxes[i]) { exp_a.push(u32(i)) }
+        i = i + usize(1)
+    }
+    assert(got_a == usize(exp_a.len))
+    sort_u32s(&mut out_aabb, got_a)
+    sort_u32s(&mut exp_a, usize(exp_a.len))
+    i = usize(0)
+    while i < got_a {
+        assert(out_aabb[i] == exp_a[i])
+        i = i + usize(1)
+    }
+
+    // overlap_sphere_candidates vs oracle
+    sc := Vec3::new(f32(1.0), f32(-1.0), f32(0.5))
+    sr := f32(4.0)
+    mut out_sph := make_u32_buf(usize(128))
+    got_s := bp.overlap_sphere_candidates(sc, sr, &mut out_sph)
+    mut exp_s: []u32 = []
+    i = usize(0)
+    while i < n {
+        if sphere_overlaps_box(sc, sr, &boxes[i]) { exp_s.push(u32(i)) }
+        i = i + usize(1)
+    }
+    assert(got_s == usize(exp_s.len))
+    sort_u32s(&mut out_sph, got_s)
+    sort_u32s(&mut exp_s, usize(exp_s.len))
+    i = usize(0)
+    while i < got_s {
+        assert(out_sph[i] == exp_s[i])
+        i = i + usize(1)
+    }
+
+    // raycast_candidates sorted ascending by t_min, including axis-aligned parallel ray.
+    mut bp_ray := Broadphase::new(f32(0.1))
+    _ := bp_ray.insert(u32(30), Aabb::from_vec3(Vec3::new(f32(10.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(12.0), f32(1.0), f32(1.0))), true)
+    _ := bp_ray.insert(u32(10), Aabb::from_vec3(Vec3::new(f32(2.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(4.0), f32(1.0), f32(1.0))), false)
+    _ := bp_ray.insert(u32(20), Aabb::from_vec3(Vec3::new(f32(6.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(8.0), f32(1.0), f32(1.0))), true)
+    _ := bp_ray.insert(u32(99), Aabb::from_vec3(Vec3::new(f32(2.0), f32(5.0), f32(-1.0)), Vec3::new(f32(4.0), f32(7.0), f32(1.0))), false)
+    mut out_ray := make_u32_buf(usize(8))
+    rn := bp_ray.raycast_candidates(Vec3::zero(), Vec3::new(f32(1.0), f32(0.0), f32(0.0)), f32(100.0), &mut out_ray)
+    assert(rn == usize(3))
+    assert(out_ray[0] == u32(10))
+    assert(out_ray[1] == u32(20))
+    assert(out_ray[2] == u32(30))
+
+    // Limited max_t and truncated buffer keep closest hits only.
+    mut out_ray2 := make_u32_buf(usize(2))
+    rn2 := bp_ray.raycast_candidates(Vec3::zero(), Vec3::new(f32(1.0), f32(0.0), f32(0.0)), f32(100.0), &mut out_ray2)
+    assert(rn2 == usize(2))
+    assert(out_ray2[0] == u32(10))
+    assert(out_ray2[1] == u32(20))
+    rn3 := bp_ray.raycast_candidates(Vec3::zero(), Vec3::new(f32(1.0), f32(0.0), f32(0.0)), f32(5.0), &mut out_ray)
+    assert(rn3 == usize(1) && out_ray[0] == u32(10))
+
+    // Random ray vs oracle t_min ordering.
+    ro := Vec3::new(f32(-12.0), f32(0.5), f32(-0.5))
+    rd := Vec3::new(f32(0.8), f32(-0.1), f32(0.2)).normalize()
+    mut out_rr := make_u32_buf(usize(64))
+    gn := bp.raycast_candidates(ro, rd, f32(50.0), &mut out_rr)
+    mut prev_t := f32(-1.0)
+    i = usize(0)
+    while i < gn {
+        (ok, t) := oracle_ray_aabb(ro, rd, f32(50.0), &boxes[usize(out_rr[i])])
+        assert(ok)
+        assert(t >= prev_t - f32(1.0e-5))
+        prev_t = t
+        i = i + usize(1)
+    }
+    mut exp_rc := usize(0)
+    i = usize(0)
+    while i < n {
+        (ok, _) := oracle_ray_aabb(ro, rd, f32(50.0), &boxes[i])
+        if ok { exp_rc = exp_rc + usize(1) }
+        i = i + usize(1)
+    }
+    assert(gn == exp_rc)
+}
+
+@test fn broadphase_degenerate_coincident_and_steady_state() {
+    mut bp := Broadphase::with_capacity(f32(0.0), usize(64))
+    // 16 coincident point boxes at origin (including -0.0 normalization check).
+    pt_neg := Aabb::from_vec3(Vec3::new(f32(-0.0), f32(-0.0), f32(-0.0)), Vec3::new(f32(-0.0), f32(-0.0), f32(-0.0)))
+    pt_pos := Aabb::from_vec3(Vec3::new(f32(0.0), f32(0.0), f32(0.0)), Vec3::new(f32(0.0), f32(0.0), f32(0.0)))
+    mut i := usize(0)
+    while i < usize(16) {
+        b := if (i % usize(2)) == usize(0) { pt_neg } else { pt_pos }
+        _ := bp.insert(u32(i), b, false)
+        i = i + usize(1)
+    }
+    // 16 * 15 / 2 = 120 unique pairs.
+    assert(bp.compute_pairs() == usize(120))
+    bp.optimize_dynamic()
+    assert(bp.compute_pairs() == usize(120))
+
+    // Steady-state repeated calls keep stable pointer/capacity (zero reallocations).
+    first_ptr := bp.pairs_ptr()
+    mut s := usize(0)
+    while s < usize(32) {
+        assert(bp.compute_pairs() == usize(120))
+        assert(bp.pairs_ptr() == first_ptr)
+        s = s + usize(1)
+    }
+
+    // Raycast with zero direction on point at origin returns hit t = 0.
+    mut out_z := make_u32_buf(usize(32))
+    assert(bp.raycast_candidates(Vec3::zero(), Vec3::zero(), f32(10.0), &mut out_z) == usize(16))
+    assert(bp.raycast_candidates(Vec3::new(f32(1.0), f32(0.0), f32(0.0)), Vec3::zero(), f32(10.0), &mut out_z) == usize(0))
+}
+
+@test fn broadphase_auto_optimize_and_sap_queries() {
+    // 180 mixed static/dynamic proxies trigger auto spatial-median optimize (>= 128 leaves).
+    mut rng := Rng::new(u32(0xBEEF0123))
+    mut bp := Broadphase::with_capacity(f32(0.1), usize(200))
+    mut sap := SapBroadphase::with_capacity(f32(0.1), usize(200))
+    n := usize(180)
+    mut pids: []u32 = []
+    mut sids: []u32 = []
+    mut is_stat: []bool = []
+    mut is_act: []bool = []
+    mut i := usize(0)
+    while i < n {
+        cx := rng.range(f32(-12.0), f32(12.0))
+        cy := rng.range(f32(-12.0), f32(12.0))
+        cz := rng.range(f32(-12.0), f32(12.0))
+        h := rng.range(f32(0.4), f32(1.2))
+        b := Aabb::from_vec3(Vec3::new(cx - h, cy - h, cz - h), Vec3::new(cx + h, cy + h, cz + h))
+        st := (i % usize(5)) == usize(0)
+        act := !st && (i % usize(3)) != usize(0)
+        pid := bp.insert(u32(i), b, st)
+        sid := sap.insert(u32(i), b, st)
+        if !st {
+            bp.set_active(pid, act)
+            sap.set_active(sid, act)
+        }
+        pids.push(pid)
+        sids.push(sid)
+        is_stat.push(st)
+        is_act.push(act)
+        i = i + usize(1)
+    }
+
+    // Verify auto-optimized BVH pairs match brute-force fat-AABB oracle identically.
+    mut oracle: []BroadphasePair = []
+    i = usize(0)
+    while i < n {
+        fi := bp.get_fat_aabb(pids[i])
+        mut j := i + usize(1)
+        while j < n {
+            if !(is_stat[i] && is_stat[j]) && (is_act[i] || is_act[j]) {
+                fj := bp.get_fat_aabb(pids[j])
+                if aabb_overlaps(&fi, &fj) {
+                    oracle.push(BroadphasePair::canonical(u32(i), u32(j)))
+                }
+            }
+            j = j + usize(1)
+        }
+        i = i + usize(1)
+    }
+    bp_n := bp.compute_pairs()
+    mut bp_pairs: []BroadphasePair = []
+    i = usize(0)
+    while i < bp_n {
+        bp_pairs.push(bp.pair_at(i))
+        i = i + usize(1)
+    }
+    assert_pairs_match(&mut bp_pairs, bp_n, &mut oracle, usize(oracle.len))
+
+    // SAP compute_pairs matches exact same fat-AABB oracle (same margin, zero displacement).
+    sap_n := sap.compute_pairs()
+    mut sap_pairs: []BroadphasePair = []
+    i = usize(0)
+    while i < sap_n {
+        sap_pairs.push(sap.pair_at(i))
+        i = i + usize(1)
+    }
+    assert_pairs_match(&mut sap_pairs, sap_n, &mut oracle, usize(oracle.len))
+
+    // Exercise SAP queries and removal.
+    mut out := make_u32_buf(usize(64))
+    qa := Aabb::from_vec3(Vec3::new(f32(-3.0), f32(-3.0), f32(-3.0)), Vec3::new(f32(3.0), f32(3.0), f32(3.0)))
+    assert(sap.query_aabb(&qa, &mut out) > usize(0))
+    assert(sap.overlap_sphere_candidates(Vec3::zero(), f32(5.0), &mut out) > usize(0))
+    rn := sap.raycast_candidates(Vec3::new(f32(-20.0), f32(0.0), f32(0.0)), Vec3::unit_x(), f32(40.0), &mut out)
+    assert(rn <= usize(64))
+    sap.remove(sids[0])
+    assert(sap.proxy_count() == n - usize(1))
+    bp.remove(pids[0])
+    assert(bp.proxy_count() == n - usize(1))
+    // Recompute pairs after removal works cleanly.
+    assert(bp.compute_pairs() <= bp_n)
+    assert(sap.compute_pairs() <= sap_n)
+
+    // Verify RayIter closest-hit traversal matches raycast_candidates oracle (including shrinking best_t,
+    // static + dynamic hits, parallel axis ray, zero dir, and miss).
+    ro_it := Vec3::new(f32(-20.0), f32(0.0), f32(0.0))
+    rd_it := Vec3::unit_x()
+    mut exp_ray := make_u32_buf(usize(256))
+    exp_rn := bp.raycast_candidates(ro_it, rd_it, f32(40.0), &mut exp_ray)
+    mut it := bp.ray_iter(ro_it, rd_it, f32(40.0))
+    mut it_best := f32(40.0)
+    mut found_uid := u32(0xFFFFFFFF)
+    while true {
+        (ok, uid, t_aabb) := it.next_hit(&bp, it_best)
+        if !ok { break }
+        assert(t_aabb <= it_best + f32(1.0e-5))
+        fb := bp.get_fat_aabb(pids[usize(uid)])
+        (or_ok, or_t) := oracle_ray_aabb(ro_it, rd_it, f32(40.0), &fb)
+        assert(or_ok && (or_t - t_aabb).abs() < f32(1.0e-4))
+        if t_aabb < it_best {
+            it_best = t_aabb
+            found_uid = uid
+        }
+    }
+    if exp_rn > usize(0) {
+        // Every tight hit from raycast_candidates must be <= tightened fat AABB best_t.
+        assert(found_uid != u32(0xFFFFFFFF))
+        tb := bp.get_tight_aabb(pids[usize(exp_ray[0])])
+        (_, t_exp) := oracle_ray_aabb(ro_it, rd_it, f32(40.0), &tb)
+        assert(it_best <= t_exp + f32(1.0e-4))
+    }
+    // Un-tightened RayIter must visit every tight raycast_candidates hit.
+    mut it_all := bp.ray_iter(ro_it, rd_it, f32(40.0))
+    mut got_it := make_u32_buf(usize(256))
+    mut it_cnt_all := usize(0)
+    while true {
+        (ok, uid, _) := it_all.next_hit(&bp, f32(40.0))
+        if !ok { break }
+        got_it[it_cnt_all] = uid
+        it_cnt_all = it_cnt_all + usize(1)
+    }
+    assert(it_cnt_all >= exp_rn)
+    i = usize(0)
+    while i < exp_rn {
+        mut seen := false
+        mut k := usize(0)
+        while k < it_cnt_all {
+            if got_it[k] == exp_ray[i] { seen = true; break }
+            k = k + usize(1)
+        }
+        assert(seen)
+        i = i + usize(1)
+    }
+
+    // Non-parallel ray missing the entire scene returns false immediately.
+    mut it_miss := bp.ray_iter(Vec3::new(f32(100.0), f32(100.0), f32(100.0)), Vec3::new(f32(1.0), f32(2.0), f32(3.0)), f32(50.0))
+    (m_ok, _, _) := it_miss.next_hit(&bp, f32(50.0))
+    assert(!m_ok)
+
+    // Verify dynamic ray_iter finds closest tightened hit matching oracle.
+    mut bp_r := Broadphase::new(f32(0.1))
+    _ := bp_r.insert(u32(30), Aabb::from_vec3(Vec3::new(f32(10.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(12.0), f32(1.0), f32(1.0))), true)
+    _ := bp_r.insert(u32(10), Aabb::from_vec3(Vec3::new(f32(2.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(4.0), f32(1.0), f32(1.0))), false)
+    _ := bp_r.insert(u32(20), Aabb::from_vec3(Vec3::new(f32(6.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(8.0), f32(1.0), f32(1.0))), true)
+    mut it_r := bp_r.ray_iter(Vec3::zero(), Vec3::new(f32(1.0), f32(0.01), f32(0.0)), f32(100.0))
+    mut best_t := f32(100.0)
+    mut best_id := u32(999)
+    while true {
+        (ok, uid, t_aabb) := it_r.next_hit(&bp_r, best_t)
+        if !ok { break }
+        if t_aabb < best_t {
+            best_t = t_aabb
+            best_id = uid
+        }
+    }
+    assert(best_id == u32(10))
+
+    // Verify RayIter::empty + ray_init_into reuse and negative-direction sign-ordered slab.
+    mut it_reuse := RayIter::empty()
+    bp_r.ray_init_into(&mut it_reuse, Vec3::new(f32(20.0), f32(0.0), f32(0.0)), Vec3::new(f32(-1.0), f32(-0.01), f32(-0.01)), f32(100.0))
+    mut bt2 := f32(100.0)
+    mut bi2 := u32(999)
+    while true {
+        (ok, uid, ta) := it_reuse.next_hit(&bp_r, bt2)
+        if !ok { break }
+        if ta < bt2 {
+            bt2 = ta
+            bi2 = uid
+        }
+    }
+    assert(bi2 == u32(30))
+
+    // Verify raw BVH node accessors and layout constants match leaf data.
+    assert(N_WORDS == usize(8))
+    assert(F_MIN_X == usize(0) && F_MIN_Y == usize(1) && F_MIN_Z == usize(2))
+    assert(F_MAX_X == usize(3) && F_MAX_Y == usize(4) && F_MAX_Z == usize(5))
+    assert(W_C1_OR_USER == usize(6) && W_META == usize(7))
+    s_root := bp_r.static_root()
+    d_root := bp_r.dynamic_root()
+    assert(s_root != NODE_NULL && d_root != NODE_NULL)
+    unsafe {
+        du := bp_r.dynamic_nodes_ptr().add(usize(d_root).shl(usize(3)))
+        assert(du.add(W_META).read().bit_and(META_LEAF) != u32(0))
+        assert(du.add(W_C1_OR_USER).read() == u32(10))
+        df := du.cast<f32>()
+        assert((df.add(F_MIN_X).read() - f32(1.9)).abs() < f32(1.0e-4))
+        assert((df.add(F_MAX_X).read() - f32(4.1)).abs() < f32(1.0e-4))
+        su := bp_r.static_nodes_ptr().add(usize(s_root).shl(usize(3)))
+        assert(su.add(W_META).read().bit_and(META_LEAF) == u32(0))
+    }
+
+    // Verify QBVH4 static tree build, exact oracle parity, single-leaf case, and invalidation.
+    assert(QBVH_WORDS == usize(32))
+    mut bp_q := Broadphase::new(f32(0.0))
+    b_single := Aabb::from_vec3(Vec3::new(f32(1.0), f32(-1.0), f32(-1.0)), Vec3::new(f32(3.0), f32(1.0), f32(1.0)))
+    ps := bp_q.insert(u32(77), b_single, true)
+    assert(bp_q.static_qbvh_root() == NODE_NULL)
+    bp_q.optimize_static()
+    assert(bp_q.static_qbvh_root() == u32(0))
+    unsafe {
+        qu := bp_q.static_qbvh_ptr()
+        assert(qu.add(QBVH_META).read() == u32(0x11))
+        assert(qu.add(QBVH_CHILD).read() == u32(77))
+    }
+    bp_q.remove(ps)
+    assert(bp_q.static_qbvh_root() == NODE_NULL)
+
+    mut rngq := Rng::new(u32(0x4B524108))
+    mut qboxes: []Aabb = []
+    i = usize(0)
+    while i < usize(120) {
+        cx := rngq.range(f32(-20.0), f32(20.0))
+        cy := rngq.range(f32(-20.0), f32(20.0))
+        cz := rngq.range(f32(-20.0), f32(20.0))
+        hx := rngq.range(f32(0.4), f32(1.5))
+        b := Aabb::from_vec3(Vec3::new(cx - hx, cy - hx, cz - hx), Vec3::new(cx + hx, cy + hx, cz + hx))
+        _ := bp_q.insert(u32(i), b, true)
+        qboxes.push(b)
+        i = i + usize(1)
+    }
+    bp_q.optimize_static()
+    assert(bp_q.static_qbvh_root() == u32(0))
+    mut ridx := usize(0)
+    while ridx < usize(64) {
+        ro := Vec3::new(rngq.range(f32(-30.0), f32(30.0)), rngq.range(f32(-30.0), f32(30.0)), rngq.range(f32(-30.0), f32(30.0)))
+        rd := Vec3::new(rngq.range(f32(-1.0), f32(1.0)), rngq.range(f32(-1.0), f32(1.0)), rngq.range(f32(-1.0), f32(1.0))).normalize_or_zero()
+        mut exp_hits := usize(0)
+        mut best_exp := f32(150.0)
+        i = usize(0)
+        while i < usize(120) {
+            (ok, te) := oracle_ray_aabb(ro, rd, f32(150.0), &qboxes[i])
+            if ok {
+                exp_hits = exp_hits + usize(1)
+                if te < best_exp { best_exp = te }
+            }
+            i = i + usize(1)
+        }
+        mut got_hits := usize(0)
+        mut best_got := f32(150.0)
+        mut qst: [u32; 128] = [u32(0); 128]
+        qst[0] = bp_q.static_qbvh_root()
+        mut qsp := usize(1)
+        unsafe {
+            qp := bp_q.static_qbvh_ptr()
+            while qsp > usize(0) {
+                qsp = qsp - usize(1)
+                qu := qp.add(usize(qst[qsp]).shl(usize(5)))
+                qf := qu.cast<f32>()
+                qm := qu.add(QBVH_META).read()
+                mut k := usize(0)
+                while k < usize(4) {
+                    bit := u32(1).shl(u32(k))
+                    if qm.bit_and(bit) != u32(0) {
+                        bx := Aabb::from_vec3(
+                            Vec3::new(qf.add(QBVH_MIN_X + k).read(), qf.add(QBVH_MIN_Y + k).read(), qf.add(QBVH_MIN_Z + k).read()),
+                            Vec3::new(qf.add(QBVH_MAX_X + k).read(), qf.add(QBVH_MAX_Y + k).read(), qf.add(QBVH_MAX_Z + k).read()),
+                        )
+                        (ok, te) := oracle_ray_aabb(ro, rd, f32(150.0), &bx)
+                        if ok {
+                            if qm.bit_and(bit.shl(u32(4))) != u32(0) {
+                                got_hits = got_hits + usize(1)
+                                if te < best_got { best_got = te }
+                            } else {
+                                qst[qsp] = qu.add(QBVH_CHILD + k).read()
+                                qsp = qsp + usize(1)
+                            }
+                        }
+                    }
+                    k = k + usize(1)
+                }
+            }
+        }
+        assert(got_hits == exp_hits)
+        assert((best_got - best_exp).abs() < f32(1.0e-4))
+        ridx = ridx + usize(1)
+    }
+
+    // Verify upward expand-only refit + teleport on >= 180-leaf dynamic tree match oracle exactly.
+    mut rng2 := Rng::new(u32(0xFACE0099))
+    mut bp_refit := Broadphase::with_capacity(f32(0.1), usize(200))
+    mut rids: []u32 = []
+    mut rboxes: []Aabb = []
+    i = usize(0)
+    while i < usize(180) {
+        cx := rng2.range(f32(-15.0), f32(15.0))
+        cy := rng2.range(f32(-15.0), f32(15.0))
+        cz := rng2.range(f32(-15.0), f32(15.0))
+        b := Aabb::from_vec3(Vec3::new(cx - f32(0.5), cy - f32(0.5), cz - f32(0.5)), Vec3::new(cx + f32(0.5), cy + f32(0.5), cz + f32(0.5)))
+        rids.push(bp_refit.insert(u32(i), b, false))
+        rboxes.push(b)
+        i = i + usize(1)
+    }
+    _ := bp_refit.compute_pairs() // triggers initial auto-optimize
+    // Local moves (hit upward expand-only refit) + teleports (hit full reinsert).
+    i = usize(0)
+    while i < usize(180) {
+        old := rboxes[i]
+        d := if (i % usize(10)) == usize(0) {
+            Vec3::new(f32(25.0), f32(-10.0), f32(15.0))
+        } else {
+            Vec3::new(f32(0.35), f32(-0.2), f32(0.25))
+        }
+        nb := Aabb::from_vec3(
+            Vec3::new(old.min.x() + d.x, old.min.y() + d.y, old.min.z() + d.z),
+            Vec3::new(old.max.x() + d.x, old.max.y() + d.y, old.max.z() + d.z),
+        )
+        rboxes[i] = nb
+        _ := bp_refit.update(rids[i], nb, d)
+        i = i + usize(1)
+    }
+    // Single spawn into an already-optimized large tree must stay valid and match oracle.
+    extra := Aabb::from_vec3(Vec3::new(f32(-0.5), f32(-0.5), f32(-0.5)), Vec3::new(f32(0.5), f32(0.5), f32(0.5)))
+    rids.push(bp_refit.insert(u32(180), extra, false))
+    rboxes.push(extra)
+    total_r := usize(181)
+    mut or2: []BroadphasePair = []
+    i = usize(0)
+    while i < total_r {
+        fi := bp_refit.get_fat_aabb(rids[i])
+        mut j := i + usize(1)
+        while j < total_r {
+            fj := bp_refit.get_fat_aabb(rids[j])
+            if aabb_overlaps(&fi, &fj) {
+                or2.push(BroadphasePair::canonical(u32(i), u32(j)))
+            }
+            j = j + usize(1)
+        }
+        i = i + usize(1)
+    }
+    rn_out := bp_refit.compute_pairs()
+    mut got2: []BroadphasePair = []
+    i = usize(0)
+    while i < rn_out {
+        got2.push(bp_refit.pair_at(i))
+        i = i + usize(1)
+    }
+    assert_pairs_match(&mut got2, rn_out, &mut or2, usize(or2.len))
+}
+
+fn verify_bp_against_oracle(bp: &mut Broadphase, pids: &[]u32, uids: &[]u32, act: &[]bool, is_stat: &[]bool) {
+    n := usize(pids.len)
+    mut expected: []BroadphasePair = []
+    mut i := usize(0)
+    while i < n {
+        fi := bp.get_fat_aabb(pids[i])
+        mut j := i + usize(1)
+        while j < n {
+            if !(is_stat[i] && is_stat[j]) && (act[i] || act[j]) {
+                fj := bp.get_fat_aabb(pids[j])
+                if aabb_overlaps(&fi, &fj) {
+                    expected.push(BroadphasePair::canonical(uids[i], uids[j]))
+                }
+            }
+            j = j + usize(1)
+        }
+        i = i + usize(1)
+    }
+    got_n := bp.compute_pairs()
+    mut got: []BroadphasePair = []
+    i = usize(0)
+    while i < got_n {
+        got.push(bp.pair_at(i))
+        i = i + usize(1)
+    }
+    assert_pairs_match(&mut got, got_n, &mut expected, usize(expected.len))
+}
+
+@test fn broadphase_sap4_edge_cases_and_axis_switching() {
+    // 1. n=35 dynamic (with some sleeping) + 3 static (exercises all_active==false + static tail 0..3).
+    mut bp := Broadphase::with_capacity(f32(0.08), usize(40))
+    mut pids: []u32 = []
+    mut uids: []u32 = []
+    mut act: []bool = []
+    mut is_stat: []bool = []
+    mut rng := Rng::new(u32(0x1357_9BDF))
+    mut i := usize(0)
+    while i < usize(3) {
+        x := f32(-2.0) + f32(i) * f32(2.0)
+        b := Aabb::from_vec3(Vec3::new(x - f32(1.0), f32(-1.0), f32(-3.0)), Vec3::new(x + f32(1.0), f32(0.5), f32(3.0)))
+        u := u32(usize(1000) + i)
+        pids.push(bp.insert(u, b, true))
+        uids.push(u)
+        act.push(false)
+        is_stat.push(true)
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < usize(35) {
+        cx := rng.range(f32(-3.0), f32(3.0))
+        cy := rng.range(f32(0.0), f32(2.0))
+        cz := rng.range(f32(-3.0), f32(3.0))
+        b := Aabb::from_vec3(Vec3::new(cx - f32(0.5), cy - f32(0.5), cz - f32(0.5)), Vec3::new(cx + f32(0.5), cy + f32(0.5), cz + f32(0.5)))
+        pid := bp.insert(u32(i), b, false)
+        awake := (i % usize(3)) != usize(0)
+        bp.set_active(pid, awake)
+        pids.push(pid)
+        uids.push(u32(i))
+        act.push(awake)
+        is_stat.push(false)
+        i = i + usize(1)
+    }
+    verify_bp_against_oracle(&mut bp, &pids, &uids, &act, &is_stat)
+
+    // 2. Massive teleport triggers Shell-sort fallback inside SAP4 insertion sort.
+    i = usize(3)
+    while i < usize(38) {
+        nx := rng.range(f32(-4.0), f32(4.0))
+        ny := rng.range(f32(-1.0), f32(3.0))
+        nz := rng.range(f32(-4.0), f32(4.0))
+        nb := Aabb::from_vec3(Vec3::new(nx - f32(0.5), ny - f32(0.5), nz - f32(0.5)), Vec3::new(nx + f32(0.5), ny + f32(0.5), nz + f32(0.5)))
+        _ := bp.update(pids[i], nb, Vec3::zero())
+        i = i + usize(1)
+    }
+    verify_bp_against_oracle(&mut bp, &pids, &uids, &act, &is_stat)
+
+    // 3. Remove + insert exercises sap_dirty_topo rebuild.
+    bp.remove(pids[5])
+    bp.remove(pids[12])
+    mut pids2: []u32 = []
+    mut uids2: []u32 = []
+    mut act2: []bool = []
+    mut stat2: []bool = []
+    i = usize(0)
+    while i < usize(pids.len) {
+        if i != usize(5) && i != usize(12) {
+            pids2.push(pids[i])
+            uids2.push(uids[i])
+            act2.push(act[i])
+            stat2.push(is_stat[i])
+        }
+        i = i + usize(1)
+    }
+    nb_new := Aabb::from_vec3(Vec3::new(f32(-0.4), f32(-0.4), f32(-0.4)), Vec3::new(f32(0.4), f32(0.4), f32(0.4)))
+    pids2.push(bp.insert(u32(777), nb_new, false))
+    uids2.push(u32(777))
+    act2.push(true)
+    stat2.push(false)
+    verify_bp_against_oracle(&mut bp, &pids2, &uids2, &act2, &stat2)
+
+    // 4. Vertical tower (axis 0 -> 1 switch) + 20 static leaves (>16 static BVH path).
+    mut bt := Broadphase::with_capacity(f32(0.05), usize(70))
+    mut tp: []u32 = []
+    mut tu: []u32 = []
+    mut ta: []bool = []
+    mut ts: []bool = []
+    i = usize(0)
+    while i < usize(20) {
+        y := f32(i) * f32(1.5)
+        b := Aabb::from_vec3(Vec3::new(f32(-0.6), y - f32(0.4), f32(-0.6)), Vec3::new(f32(0.6), y + f32(0.4), f32(0.6)))
+        u := u32(usize(2000) + i)
+        tp.push(bt.insert(u, b, true))
+        tu.push(u)
+        ta.push(false)
+        ts.push(true)
+        i = i + usize(1)
+    }
+    i = usize(0)
+    while i < usize(48) {
+        y := f32(i) * f32(0.9)
+        b := Aabb::from_vec3(Vec3::new(f32(-0.5), y, f32(-0.5)), Vec3::new(f32(0.5), y + f32(1.0), f32(0.5)))
+        tp.push(bt.insert(u32(i), b, false))
+        tu.push(u32(i))
+        ta.push(true)
+        ts.push(false)
+        i = i + usize(1)
+    }
+    verify_bp_against_oracle(&mut bt, &tp, &tu, &ta, &ts)
+    // Second call runs on switched Y axis.
+    verify_bp_against_oracle(&mut bt, &tp, &tu, &ta, &ts)
+
+    // 5. Extreme coordinate >= SAP4_LIMIT falls back cleanly to Dual-Tree BVH.
+    far := Aabb::from_vec3(Vec3::new(f32(2.0e29), f32(0.0), f32(0.0)), Vec3::new(f32(2.0e29) + f32(1.0), f32(1.0), f32(1.0)))
+    _ := bt.update(tp[20], far, Vec3::zero())
+    verify_bp_against_oracle(&mut bt, &tp, &tu, &ta, &ts)
+}

@@ -1,0 +1,808 @@
+// kraft benchmark runner implementing bench/SPEC.md bit-for-bit.
+capability stdio, unsafe
+
+import std.math as math
+import std.time
+import prick.quat.Quat
+import prick.vec.Vec3
+import kraft.broadphase.RayIter
+import kraft.types.{
+    BodyDesc,
+    BodyId,
+    ColliderDesc,
+    Material,
+    PhysicsConfig,
+    Shape,
+    is_finite_f32,
+}
+import kraft.world.PhysicsWorld
+
+const DT: f32 = f32(1.0) / f32(60.0)
+const PI_F32: f32 = f32(3.14159265358979323846)
+const TWO_PI_F32: f32 = f32(6.28318530717958647692)
+const RAD_TO_DEG: f32 = f32(57.29577951308232)
+
+static mut SINK_U64: u64 = u64(0)
+
+@inline(never)
+fn sink_f64(v: f64) {
+    unsafe { SINK_U64 = SINK_U64.bit_xor(u64(v.to_u64_bits())) }
+}
+
+@inline(never)
+fn now_ns() -> i64 {
+    time.monotonic_ns()
+}
+
+struct Rng {
+    state: u32,
+}
+
+impl Rng {
+    fn new(seed: u32) -> Self {
+        Self { state: if seed == u32(0) { u32(1) } else { seed } }
+    }
+
+    @inline(always)
+    fn next_u32(&mut self) -> u32 {
+        mut x := self.state
+        x = x.bit_xor(x.shl(u32(13)))
+        x = x.bit_xor(x.shr(u32(17)))
+        x = x.bit_xor(x.shl(u32(5)))
+        self.state = x
+        x
+    }
+
+    @inline(always)
+    fn next_f32_01(&mut self) -> f32 {
+        u := self.next_u32().shr(u32(8))
+        f32(u) * (f32(1.0) / f32(16777216.0))
+    }
+
+    @inline(always)
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32_01()
+    }
+
+    fn gen_vec3(&mut self, lo: f32, hi: f32) -> Vec3 {
+        x := self.range(lo, hi)
+        y := self.range(lo, hi)
+        z := self.range(lo, hi)
+        Vec3::new(x, y, z)
+    }
+
+    fn gen_vec3_nonzero(&mut self, lo: f32, hi: f32) -> Vec3 {
+        mut v := self.gen_vec3(lo, hi)
+        if v.x * v.x + v.y * v.y + v.z * v.z < f32(0.01) {
+            v.x = v.x + f32(1.0)
+        }
+        v
+    }
+
+    fn gen_unit_quat(&mut self) -> Quat {
+        u1 := self.next_f32_01()
+        u2 := self.range(f32(0.0), TWO_PI_F32)
+        u3 := self.range(f32(0.0), TWO_PI_F32)
+        r1 := (f32(1.0) - u1).max(f32(0.0)).sqrt()
+        r2 := u1.max(f32(0.0)).sqrt()
+        Quat::new(
+            r1 * f32(math.sin(f64(u2))),
+            r1 * f32(math.cos(f64(u2))),
+            r2 * f32(math.sin(f64(u3))),
+            r2 * f32(math.cos(f64(u3))),
+        )
+    }
+}
+
+fn bench_config(gravity_y: f32) -> PhysicsConfig {
+    mut cfg := PhysicsConfig::default()
+    cfg.gravity = Vec3::new(f32(0.0), gravity_y, f32(0.0))
+    cfg.sleep_enabled = false
+    cfg.substeps = u32(1)
+    cfg.velocity_iters = u32(8)
+    cfg.relax_iters = u32(2)
+    cfg.warm_start = true
+    cfg
+}
+
+fn add_arena_pit(world: &mut PhysicsWorld, mat: Material) {
+    // Floor + 4 walls matching SPEC.md inner volume [-8,+8] x [0,+10] x [-8,+8].
+    centers := [
+        Vec3::new(f32(0.0), f32(-0.5), f32(0.0)),
+        Vec3::new(f32(8.5), f32(5.0), f32(0.0)),
+        Vec3::new(f32(-8.5), f32(5.0), f32(0.0)),
+        Vec3::new(f32(0.0), f32(5.0), f32(8.5)),
+        Vec3::new(f32(0.0), f32(5.0), f32(-8.5)),
+    ]
+    hes := [
+        Vec3::new(f32(8.0), f32(0.5), f32(8.0)),
+        Vec3::new(f32(0.5), f32(5.0), f32(8.0)),
+        Vec3::new(f32(0.5), f32(5.0), f32(8.0)),
+        Vec3::new(f32(8.0), f32(5.0), f32(0.5)),
+        Vec3::new(f32(8.0), f32(5.0), f32(0.5)),
+    ]
+    for i in 0..5 {
+        b := world.create_body(&BodyDesc::static_body(centers[i]))
+        _ := world.add_collider(b, &ColliderDesc::with_material(Shape::box_vec3(hes[i]), mat))
+    }
+}
+
+fn sort_f64(arr: &mut []f64) {
+    n := usize(arr.len)
+    mut i := usize(1)
+    while i < n {
+        key := arr[i]
+        mut j := i
+        while j > usize(0) && arr[j - usize(1)] > key {
+            arr[j] = arr[j - usize(1)]
+            j = j - usize(1)
+        }
+        arr[j] = key
+        i = i + usize(1)
+    }
+}
+
+fn sample_stats(samples: &mut []f64) -> (f64, f64, f64, f64) {
+    sort_f64(samples)
+    n := usize(samples.len)
+    min_v := samples[0]
+    mid := if n % usize(2) == usize(1) {
+        samples[n / usize(2)]
+    } else {
+        0.5 * (samples[n / usize(2) - usize(1)] + samples[n / usize(2)])
+    }
+    p95_idx := usize(f64(n - usize(1)) * 0.95)
+    p95 := samples[p95_idx]
+    sps := if mid > 0.0 { 1000.0 / mid } else { 0.0 }
+    (mid, min_v, p95, sps)
+}
+
+fn tilt_deg_from_quat(q: Quat) -> f32 {
+    c := (f32(1.0) - f32(2.0) * (q.x() * q.x() + q.z() * q.z())).max(f32(-1.0)).min(f32(1.0))
+    s := (f32(1.0) - c * c).max(f32(0.0)).sqrt()
+    f32(math.atan2(f64(s), f64(c))) * RAD_TO_DEG
+}
+
+struct BodyMetrics {
+    checksum: f64,
+    abs_sum: f64,
+    nan_count: u32,
+    max_speed: f32,
+    mean_y: f64,
+    min_y: f32,
+    max_y: f32,
+    rms_speed: f64,
+    max_quat_err: f32,
+    escaped_count: u32,
+    below_ground_count: u32,
+}
+
+fn compute_metrics(world: &PhysicsWorld, bodies: &[]BodyId, check_escape: bool, check_ground: bool) -> BodyMetrics {
+    n := usize(bodies.len)
+    mut csum := 0.0
+    mut asum := 0.0
+    mut ysum := 0.0
+    mut v2sum := 0.0
+    mut nans := u32(0)
+    mut max_spd := f32(0.0)
+    mut min_y := f32(3.4e38)
+    mut max_y := f32(-3.4e38)
+    mut max_qerr := f32(0.0)
+    mut escaped := u32(0)
+    mut below := u32(0)
+
+    mut i := usize(0)
+    while i < n {
+        id := bodies[i]
+        p := world.get_body_pos(id)
+        q := world.get_body_rot(id)
+        v := world.get_body_lin_vel(id)
+        if !is_finite_f32(p.x) || !is_finite_f32(p.y) || !is_finite_f32(p.z) ||
+            !is_finite_f32(v.x) || !is_finite_f32(v.y) || !is_finite_f32(v.z) ||
+            !is_finite_f32(q.x()) || !is_finite_f32(q.y()) || !is_finite_f32(q.z()) || !is_finite_f32(q.w())
+        {
+            nans = nans + u32(1)
+        } else {
+            csum = csum + f64(p.x) + f64(p.y) + f64(p.z)
+            asum = asum + f64(p.x.abs()) + f64(p.y.abs()) + f64(p.z.abs())
+            ysum = ysum + f64(p.y)
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+            sp2 := v.x * v.x + v.y * v.y + v.z * v.z
+            v2sum = v2sum + f64(sp2)
+            sp := sp2.sqrt()
+            if sp > max_spd { max_spd = sp }
+            qn := (q.x() * q.x() + q.y() * q.y() + q.z() * q.z() + q.w() * q.w()).sqrt()
+            qe := (qn - f32(1.0)).abs()
+            if qe > max_qerr { max_qerr = qe }
+            if check_escape && (p.x.abs() > f32(8.5) || p.z.abs() > f32(8.5) || p.y < f32(-0.5)) {
+                escaped = escaped + u32(1)
+            }
+            if check_ground && p.y < f32(-0.1) {
+                below = below + u32(1)
+            }
+        }
+        i = i + usize(1)
+    }
+    inv_n := if n > usize(0) { 1.0 / f64(n) } else { 0.0 }
+    sink_f64(csum)
+    BodyMetrics {
+        checksum: csum,
+        abs_sum: asum,
+        nan_count: nans,
+        max_speed: max_spd,
+        mean_y: ysum * inv_n,
+        min_y: if n > usize(0) { min_y } else { f32(0.0) },
+        max_y: if n > usize(0) { max_y } else { f32(0.0) },
+        rms_speed: (v2sum * inv_n).sqrt(),
+        max_quat_err: max_qerr,
+        escaped_count: escaped,
+        below_ground_count: below,
+    }
+}
+
+fn print_common_fields(
+    name: &str,
+    steps: u32,
+    dyn_n: u32,
+    stat_n: u32,
+    samples: usize,
+    med: f64,
+    min_v: f64,
+    p95: f64,
+    sps: f64,
+    m: &BodyMetrics,
+) {
+    print(f"        \"{name}\": {{\n")
+    print(f"          \"steps\": {steps},\n")
+    print(f"          \"dynamic_bodies\": {dyn_n},\n")
+    print(f"          \"static_bodies\": {stat_n},\n")
+    print(f"          \"samples\": {samples},\n")
+    print(f"          \"median_ms_per_step\": {med:.6f},\n")
+    print(f"          \"min_ms_per_step\": {min_v:.6f},\n")
+    print(f"          \"p95_ms_per_step\": {p95:.6f},\n")
+    print(f"          \"steps_per_sec\": {sps:.3f},\n")
+    print(f"          \"checksum\": {m.checksum:.6f},\n")
+    print(f"          \"abs_sum\": {m.abs_sum:.6f},\n")
+    print(f"          \"nan_count\": {m.nan_count},\n")
+    print(f"          \"max_speed\": {m.max_speed:.6f},\n")
+    print(f"          \"mean_y\": {m.mean_y:.6f},\n")
+    print(f"          \"min_y\": {m.min_y:.6f},\n")
+    print(f"          \"max_y\": {m.max_y:.6f},\n")
+    print(f"          \"final_rms_speed\": {m.rms_speed:.6f}")
+}
+
+fn run_free_fall_10k() {
+    steps := u32(120)
+    n := usize(10000)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    for s in 0..6 {
+        mut rng := Rng::new(u32(0x4B524101))
+        mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+        mut ids: []BodyId = []
+        mat := Material::new(f32(0.5), f32(0.0), f32(1.0))
+        sh := Shape::sphere(f32(0.5))
+        cd := ColliderDesc::with_material(sh, mat)
+        for i in 0..n {
+            ix := i % usize(25)
+            iy := (i / usize(25)) % usize(20)
+            iz := i / usize(500)
+            pos := Vec3::new(
+                (f32(ix) - f32(12.0)) * f32(6.0),
+                f32(200.0) + f32(iy) * f32(6.0),
+                (f32(iz) - f32(10.0)) * f32(6.0),
+            )
+            lv := rng.gen_vec3(f32(-1.0), f32(1.0))
+            av := rng.gen_vec3(f32(-3.0), f32(3.0))
+            q := rng.gen_unit_quat()
+            mut bd := BodyDesc::dynamic(pos)
+            bd.rotation = q
+            bd.linear_velocity = lv
+            bd.angular_velocity = av
+            bd.linear_damping = f32(0.05)
+            bd.angular_damping = f32(0.05)
+            bd.allow_sleep = false
+            b := w.create_body(&bd)
+            _ := w.add_collider(b, &cd)
+            ids.push(b)
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, false, false)
+        if s >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("free_fall_10k", steps, u32(n), u32(0), usize(5), med, min_v, p95, sps, &last_m)
+    print(f",\n          \"max_quat_norm_err\": {last_m.max_quat_err:.8f}\n        }},\n")
+}
+
+fn run_broadphase_10k() {
+    steps := u32(60)
+    n := usize(10000)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    for s in 0..6 {
+        mut rng := Rng::new(u32(0x4B524102))
+        mut w := PhysicsWorld::with_config(bench_config(f32(0.0)))
+        mut ids: []BodyId = []
+        cd := ColliderDesc::with_material(Shape::sphere(f32(0.5)), Material::new(f32(0.5), f32(0.0), f32(1.0)))
+        for _ in 0..n {
+            pos := rng.gen_vec3(f32(-250.0), f32(250.0))
+            lv := rng.gen_vec3(f32(-5.0), f32(5.0))
+            mut bd := BodyDesc::dynamic(pos)
+            bd.linear_velocity = lv
+            bd.linear_damping = f32(0.0)
+            bd.angular_damping = f32(0.0)
+            bd.allow_sleep = false
+            b := w.create_body(&bd)
+            _ := w.add_collider(b, &cd)
+            ids.push(b)
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, false, false)
+        if s >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("broadphase_10k", steps, u32(n), u32(0), usize(5), med, min_v, p95, sps, &last_m)
+    print("\n        },\n")
+}
+
+fn run_sphere_pit_500() {
+    steps := u32(240)
+    n := usize(500)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    mat := Material::new(f32(0.4), f32(0.2), f32(1.0))
+    cd := ColliderDesc::with_material(Shape::sphere(f32(0.5)), mat)
+    for s in 0..6 {
+        mut rng := Rng::new(u32(0x4B524103))
+        mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+        add_arena_pit(&mut w, mat)
+        mut ids: []BodyId = []
+        for i in 0..n {
+            ix := i % usize(10)
+            iz := (i / usize(10)) % usize(10)
+            iy := i / usize(100)
+            base := Vec3::new(
+                (f32(ix) - f32(4.5)) * f32(1.25),
+                f32(1.5) + f32(iy) * f32(1.25),
+                (f32(iz) - f32(4.5)) * f32(1.25),
+            )
+            jit := rng.gen_vec3(f32(-0.08), f32(0.08))
+            lv := rng.gen_vec3(f32(-0.5), f32(0.5))
+            mut bd := BodyDesc::dynamic(base.add(jit))
+            bd.linear_velocity = lv
+            bd.linear_damping = f32(0.0)
+            bd.angular_damping = f32(0.0)
+            bd.allow_sleep = false
+            b := w.create_body(&bd)
+            _ := w.add_collider(b, &cd)
+            ids.push(b)
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, true, false)
+        if s >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("sphere_pit_500", steps, u32(n), u32(5), usize(5), med, min_v, p95, sps, &last_m)
+    print(f",\n          \"escaped_count\": {last_m.escaped_count}\n        }},\n")
+}
+
+fn run_sphere_pile_1000() {
+    steps := u32(240)
+    n := usize(1000)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    mat := Material::new(f32(0.5), f32(0.1), f32(1.0))
+    cd := ColliderDesc::with_material(Shape::sphere(f32(0.5)), mat)
+    for s in 0..6 {
+        mut rng := Rng::new(u32(0x4B524104))
+        mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+        g := w.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(-0.5), f32(0.0))))
+        _ := w.add_collider(g, &ColliderDesc::with_material(Shape::box_shape(f32(50.0), f32(0.5), f32(50.0)), mat))
+        mut ids: []BodyId = []
+        for i in 0..n {
+            ix := i % usize(10)
+            iz := (i / usize(10)) % usize(10)
+            iy := i / usize(100)
+            base := Vec3::new(
+                (f32(ix) - f32(4.5)) * f32(1.15),
+                f32(1.0) + f32(iy) * f32(1.15),
+                (f32(iz) - f32(4.5)) * f32(1.15),
+            )
+            jit := rng.gen_vec3(f32(-0.04), f32(0.04))
+            mut bd := BodyDesc::dynamic(base.add(jit))
+            bd.linear_damping = f32(0.0)
+            bd.angular_damping = f32(0.0)
+            bd.allow_sleep = false
+            b := w.create_body(&bd)
+            _ := w.add_collider(b, &cd)
+            ids.push(b)
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, false, true)
+        if s >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("sphere_pile_1000", steps, u32(n), u32(1), usize(5), med, min_v, p95, sps, &last_m)
+    print(f",\n          \"below_ground_count\": {last_m.below_ground_count}\n        }},\n")
+}
+
+fn run_box_stack_15() {
+    steps := u32(360)
+    n := usize(15)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    mut top_y := f32(0.0)
+    mut max_drift := f32(0.0)
+    mut max_tilt := f32(0.0)
+    mat := Material::new(f32(0.6), f32(0.0), f32(1.0))
+    cd := ColliderDesc::with_material(Shape::box_shape(f32(0.5), f32(0.5), f32(0.5)), mat)
+    for s in 0..8 {
+        mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+        g := w.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(-0.5), f32(0.0))))
+        _ := w.add_collider(g, &ColliderDesc::with_material(Shape::box_shape(f32(20.0), f32(0.5), f32(20.0)), mat))
+        mut ids: []BodyId = []
+        for i in 0..n {
+            mut bd := BodyDesc::dynamic(Vec3::new(f32(0.0), f32(0.5) + f32(i), f32(0.0)))
+            bd.linear_damping = f32(0.0)
+            bd.angular_damping = f32(0.0)
+            bd.allow_sleep = false
+            b := w.create_body(&bd)
+            _ := w.add_collider(b, &cd)
+            ids.push(b)
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, false, false)
+        top_y = w.get_body_pos(ids[14]).y
+        max_drift = f32(0.0)
+        max_tilt = f32(0.0)
+        for i in 0..n {
+            p := w.get_body_pos(ids[i])
+            d := (p.x * p.x + p.z * p.z).sqrt()
+            if d > max_drift { max_drift = d }
+            tl := tilt_deg_from_quat(w.get_body_rot(ids[i]))
+            if tl > max_tilt { max_tilt = tl }
+        }
+        if s >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    top_err := top_y - f32(14.5)
+    intact := top_y >= f32(14.0) && max_drift < f32(0.25) && max_tilt < f32(5.0) && last_m.nan_count == u32(0)
+    intact_str := if intact { "true" } else { "false" }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("box_stack_15", steps, u32(n), u32(1), usize(7), med, min_v, p95, sps, &last_m)
+    print(f",\n          \"stack_top_y\": {top_y:.6f},\n")
+    print(f"          \"stack_top_y_err\": {top_err:.6f},\n")
+    print(f"          \"stack_max_horiz_drift\": {max_drift:.6f},\n")
+    print(f"          \"stack_max_tilt_deg\": {max_tilt:.6f},\n")
+    print(f"          \"stack_intact\": {intact_str}\n        }},\n")
+}
+
+fn run_box_stacks_10x10() {
+    steps := u32(300)
+    n := usize(100)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    mut intact_cnt := u32(0)
+    mut min_top_y := f32(3.4e38)
+    mut max_drift := f32(0.0)
+    mut max_tilt := f32(0.0)
+    mat := Material::new(f32(0.6), f32(0.0), f32(1.0))
+    cd := ColliderDesc::with_material(Shape::box_shape(f32(0.5), f32(0.5), f32(0.5)), mat)
+    for run_i in 0..8 {
+        mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+        g := w.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(-0.5), f32(0.0))))
+        _ := w.add_collider(g, &ColliderDesc::with_material(Shape::box_shape(f32(50.0), f32(0.5), f32(50.0)), mat))
+        mut ids: []BodyId = []
+        for s in 0..10 {
+            sx := s % 5
+            sz := s / 5
+            bx := (f32(sx) - f32(2.0)) * f32(5.0)
+            bz := (f32(sz) - f32(0.5)) * f32(5.0)
+            for k in 0..10 {
+                mut bd := BodyDesc::dynamic(Vec3::new(bx, f32(0.5) + f32(k), bz))
+                bd.linear_damping = f32(0.0)
+                bd.angular_damping = f32(0.0)
+                bd.allow_sleep = false
+                b := w.create_body(&bd)
+                _ := w.add_collider(b, &cd)
+                ids.push(b)
+            }
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, false, false)
+        intact_cnt = u32(0)
+        min_top_y = f32(3.4e38)
+        max_drift = f32(0.0)
+        max_tilt = f32(0.0)
+        for s in 0..10 {
+            sx := s % 5
+            sz := s / 5
+            bx := (f32(sx) - f32(2.0)) * f32(5.0)
+            bz := (f32(sz) - f32(0.5)) * f32(5.0)
+            mut s_drift := f32(0.0)
+            mut s_tilt := f32(0.0)
+            mut s_fin := true
+            for k in 0..10 {
+                p := w.get_body_pos(ids[s * 10 + k])
+                if !is_finite_f32(p.x) || !is_finite_f32(p.y) || !is_finite_f32(p.z) {
+                    s_fin = false
+                } else {
+                    dx := p.x - bx
+                    dz := p.z - bz
+                    d := (dx * dx + dz * dz).sqrt()
+                    if d > s_drift { s_drift = d }
+                    tl := tilt_deg_from_quat(w.get_body_rot(ids[s * 10 + k]))
+                    if tl > s_tilt { s_tilt = tl }
+                }
+            }
+            ty := w.get_body_pos(ids[s * 10 + 9]).y
+            if ty < min_top_y { min_top_y = ty }
+            if s_drift > max_drift { max_drift = s_drift }
+            if s_tilt > max_tilt { max_tilt = s_tilt }
+            if s_fin && ty >= f32(9.0) && s_drift < f32(0.25) && s_tilt < f32(5.0) {
+                intact_cnt = intact_cnt + u32(1)
+            }
+        }
+        if run_i >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("box_stacks_10x10", steps, u32(n), u32(1), usize(7), med, min_v, p95, sps, &last_m)
+    print(f",\n          \"stacks_intact_count\": {intact_cnt},\n")
+    print(f"          \"min_top_y\": {min_top_y:.6f},\n")
+    print(f"          \"stack_max_horiz_drift\": {max_drift:.6f},\n")
+    print(f"          \"stack_max_tilt_deg\": {max_tilt:.6f}\n        }},\n")
+}
+
+fn run_mixed_bouncing_500() {
+    steps := u32(240)
+    n := usize(500)
+    mut samples: []f64 = []
+    mut last_m := BodyMetrics {
+        checksum: 0.0, abs_sum: 0.0, nan_count: u32(0), max_speed: f32(0.0),
+        mean_y: 0.0, min_y: f32(0.0), max_y: f32(0.0), rms_speed: 0.0,
+        max_quat_err: f32(0.0), escaped_count: u32(0), below_ground_count: u32(0),
+    }
+    mat := Material::new(f32(0.4), f32(0.35), f32(1.0))
+    cd_s := ColliderDesc::with_material(Shape::sphere(f32(0.4)), mat)
+    cd_b := ColliderDesc::with_material(Shape::box_shape(f32(0.35), f32(0.35), f32(0.35)), mat)
+    cd_c := ColliderDesc::with_material(Shape::capsule(f32(0.25), f32(0.35)), mat)
+    for s in 0..6 {
+        mut rng := Rng::new(u32(0x4B524107))
+        mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+        add_arena_pit(&mut w, mat)
+        mut ids: []BodyId = []
+        for i in 0..n {
+            ix := i % usize(10)
+            iz := (i / usize(10)) % usize(10)
+            iy := i / usize(100)
+            base := Vec3::new(
+                (f32(ix) - f32(4.5)) * f32(1.45),
+                f32(1.5) + f32(iy) * f32(1.60),
+                (f32(iz) - f32(4.5)) * f32(1.45),
+            )
+            jit := rng.gen_vec3(f32(-0.05), f32(0.05))
+            q := rng.gen_unit_quat()
+            lv := rng.gen_vec3(f32(-1.5), f32(1.5))
+            av := rng.gen_vec3(f32(-2.0), f32(2.0))
+            mut bd := BodyDesc::dynamic(base.add(jit))
+            bd.rotation = q
+            bd.linear_velocity = lv
+            bd.angular_velocity = av
+            bd.linear_damping = f32(0.0)
+            bd.angular_damping = f32(0.0)
+            bd.allow_sleep = false
+            b := w.create_body(&bd)
+            m3 := i % usize(3)
+            if m3 == usize(0) {
+                _ := w.add_collider(b, &cd_s)
+            } else if m3 == usize(1) {
+                _ := w.add_collider(b, &cd_b)
+            } else {
+                _ := w.add_collider(b, &cd_c)
+            }
+            ids.push(b)
+        }
+        t0 := now_ns()
+        for _ in 0..steps {
+            _ := w.step(DT)
+        }
+        t1 := now_ns()
+        last_m = compute_metrics(&w, &ids, true, false)
+        if s >= 1 {
+            samples.push(f64(t1 - t0) / 1000000.0 / f64(steps))
+        }
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    print_common_fields("mixed_bouncing_500", steps, u32(n), u32(5), usize(5), med, min_v, p95, sps, &last_m)
+    print(f",\n          \"escaped_count\": {last_m.escaped_count}\n        }},\n")
+}
+
+fn run_raycast_10k_1k() {
+    mut rng := Rng::new(u32(0x4B524108))
+    mut w := PhysicsWorld::with_config(bench_config(f32(-9.81)))
+    mat := Material::default()
+    for i in 0..1000 {
+        pos := rng.gen_vec3(f32(-40.0), f32(40.0))
+        q := rng.gen_unit_quat()
+        mut bd := BodyDesc::static_body(pos)
+        bd.rotation = q
+        b := w.create_body(&bd)
+        m3 := i % 3
+        if m3 == 0 {
+            r := rng.range(f32(0.4), f32(1.2))
+            _ := w.add_collider(b, &ColliderDesc::with_material(Shape::sphere(r), mat))
+        } else if m3 == 1 {
+            hx := rng.range(f32(0.3), f32(1.0))
+            hy := rng.range(f32(0.3), f32(1.0))
+            hz := rng.range(f32(0.3), f32(1.0))
+            _ := w.add_collider(b, &ColliderDesc::with_material(Shape::box_shape(hx, hy, hz), mat))
+        } else {
+            r := rng.range(f32(0.2), f32(0.5))
+            hh := rng.range(f32(0.3), f32(0.8))
+            _ := w.add_collider(b, &ColliderDesc::with_material(Shape::capsule(r, hh), mat))
+        }
+    }
+    w.optimize_broadphase()
+
+    n_rays := usize(10000)
+    mut origins: []Vec3 = []
+    mut dirs: []Vec3 = []
+    for _ in 0..n_rays {
+        o := rng.gen_vec3(f32(-60.0), f32(60.0))
+        d := rng.gen_vec3_nonzero(f32(-1.0), f32(1.0)).normalize()
+        origins.push(o)
+        dirs.push(d)
+    }
+
+    mut ray_it := RayIter::empty()
+
+    max_toi := f32(150.0)
+    mut last_hits := u32(0)
+    mut last_toi := 0.0
+    for _ in 0..3 {
+        mut hits := u32(0)
+        mut tsum := 0.0
+        for r in 0..n_rays {
+            h := w.raycast_with_iter(origins[r], dirs[r], max_toi, &mut ray_it)
+            if h.hit {
+                hits = hits + u32(1)
+                tsum = tsum + f64(h.t)
+            }
+        }
+        sink_f64(tsum)
+        last_hits = hits
+        last_toi = tsum
+    }
+
+    mut samples: []f64 = []
+    for _ in 0..11 {
+        t0 := now_ns()
+        mut batches := usize(0)
+        mut hits := u32(0)
+        mut tsum := 0.0
+        while true {
+            hits = u32(0)
+            tsum = 0.0
+            for r in 0..n_rays {
+                h := w.raycast_with_iter(origins[r], dirs[r], max_toi, &mut ray_it)
+                if h.hit {
+                    hits = hits + u32(1)
+                    tsum = tsum + f64(h.t)
+                }
+            }
+            batches = batches + usize(1)
+            sink_f64(tsum)
+            if now_ns() - t0 >= i64(5000000) {
+                break
+            }
+        }
+        t1 := now_ns()
+        last_hits = hits
+        last_toi = tsum
+        samples.push(f64(t1 - t0) / 1000000.0 / f64(batches))
+    }
+    (med, min_v, p95, sps) := sample_stats(&mut samples)
+    ns_per_q := med * 1000000.0 / f64(n_rays)
+    qps := if med > 0.0 { f64(n_rays) * 1000.0 / med } else { 0.0 }
+    print(f"        \"raycast_10k_1k\": {{\n")
+    print(f"          \"steps\": 1,\n")
+    print(f"          \"dynamic_bodies\": 0,\n")
+    print(f"          \"static_bodies\": 1000,\n")
+    print(f"          \"samples\": 11,\n")
+    print(f"          \"queries_per_batch\": 10000,\n")
+    print(f"          \"median_ms_per_step\": {med:.6f},\n")
+    print(f"          \"min_ms_per_step\": {min_v:.6f},\n")
+    print(f"          \"p95_ms_per_step\": {p95:.6f},\n")
+    print(f"          \"steps_per_sec\": {sps:.3f},\n")
+    print(f"          \"median_ns_per_query\": {ns_per_q:.3f},\n")
+    print(f"          \"queries_per_sec\": {qps:.1f},\n")
+    print(f"          \"hit_count\": {last_hits},\n")
+    print(f"          \"toi_sum\": {last_toi:.6f},\n")
+    print(f"          \"checksum\": {last_toi:.6f},\n")
+    print(f"          \"abs_sum\": {last_toi:.6f},\n")
+    print(f"          \"nan_count\": 0,\n")
+    print(f"          \"max_speed\": 0.0,\n")
+    print(f"          \"mean_y\": 0.0,\n")
+    print(f"          \"min_y\": 0.0,\n")
+    print(f"          \"max_y\": 0.0,\n")
+    print(f"          \"final_rms_speed\": 0.0\n        }}\n")
+}
+
+pub fn main() -> i32 {
+    print("{\n  \"libraries\": {\n    \"kraft\": {\n")
+    print("      \"version\": \"0.1.0-dunder-2.8.0\",\n")
+    print("      \"threads\": 1,\n")
+    print("      \"solver_config\": {\"substeps\": 1, \"velocity_iters\": 8, \"relax_iters\": 2, \"warm_start\": true},\n")
+    print("      \"workloads\": {\n")
+    run_free_fall_10k()
+    run_broadphase_10k()
+    run_sphere_pit_500()
+    run_sphere_pile_1000()
+    run_box_stack_15()
+    run_box_stacks_10x10()
+    run_mixed_bouncing_500()
+    run_raycast_10k_1k()
+    print("      }\n    }\n  }\n}\n")
+    0
+}

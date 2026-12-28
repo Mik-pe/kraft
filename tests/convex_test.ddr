@@ -1,0 +1,624 @@
+capability unsafe
+
+import prick.quat.Quat
+import prick.vec.Vec3
+import ..src.types.{
+    ContactManifold,
+    INVALID_INDEX,
+    MANIFOLD_FLAG_SPECULATIVE,
+    Shape,
+    Transform,
+    is_finite_f32,
+    is_finite_vec3,
+}
+import ..src.convex.{
+    ConvexHullStore,
+    collide_convex_convex,
+    collide_convex_shape,
+    epa_penetration,
+    gjk_distance,
+    gjk_intersect,
+    raycast_shape,
+    sphere_cast_shape,
+}
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn approx_vec3(a: Vec3, b: Vec3, eps: f32) -> bool {
+    a.approx_eq(b, eps)
+}
+
+fn assert_finite_manifold(m: &ContactManifold) {
+    assert(is_finite_vec3(m.normal))
+    assert(is_finite_vec3(m.tangent1))
+    assert(is_finite_vec3(m.tangent2))
+    assert(approx(m.normal.length(), f32(1.0), f32(1.0e-3)))
+    for i in 0..usize(m.count) {
+        p := m.points[i]
+        assert(is_finite_vec3(p.world_a))
+        assert(is_finite_vec3(p.world_b))
+        assert(is_finite_vec3(p.local_a))
+        assert(is_finite_vec3(p.local_b))
+        assert(is_finite_vec3(p.normal))
+        assert(is_finite_f32(p.penetration))
+        proj := p.world_a.sub(p.world_b).dot(p.normal)
+        assert(approx(proj, p.penetration, f32(1.0e-2)))
+    }
+}
+
+struct Rng {
+    state: u32,
+}
+
+impl Rng {
+    fn new(seed: u32) -> Self { Self { state: seed } }
+
+    fn next_u32(&mut self) -> u32 {
+        mut x := self.state
+        x = x.bit_xor(x.shl(13))
+        x = x.bit_xor(x.shr(17))
+        x = x.bit_xor(x.shl(5))
+        self.state = x
+        x
+    }
+
+    fn next_f32(&mut self, lo: f32, hi: f32) -> f32 {
+        u := f32(self.next_u32().bit_and(u32(0x00FFFFFF))) / f32(16777216.0)
+        lo + u * (hi - lo)
+    }
+
+    fn next_vec3(&mut self, lo: f32, hi: f32) -> Vec3 {
+        Vec3::new(self.next_f32(lo, hi), self.next_f32(lo, hi), self.next_f32(lo, hi))
+    }
+
+    fn next_quat(&mut self) -> Quat {
+        axis := self.next_vec3(f32(-1.0), f32(1.0)).normalize_or_zero()
+        a := if axis.length_sq() > f32(0.0) { axis } else { Vec3::unit_y() }
+        Quat::from_axis_angle(a, self.next_f32(f32(-3.14159), f32(3.14159))).normalize()
+    }
+}
+
+@test fn convex_hull_mass_props_and_aabb() {
+    mut store := ConvexHullStore::new()
+
+    // Box with half-extents (1, 2, 3) -> full size (2, 4, 6), volume = 48.
+    bh := store.hull_from_box(Vec3::new(f32(1.0), f32(2.0), f32(3.0)))
+    assert(store.is_valid(bh))
+    h := store.get(bh)
+    assert(h.vert_count == u32(8))
+    assert(h.face_count == u32(6))
+    assert(h.edge_count == u32(12))
+    (vol_b, com_b, I_b) := store.compute_mass_props(bh)
+    assert(approx(vol_b, f32(48.0), f32(1.0e-3)))
+    assert(approx_vec3(com_b, Vec3::zero(), f32(1.0e-4)))
+    // Ixx = m*(4^2 + 6^2)/12 = 208, Iyy = 48*(4+36)/12 = 160, Izz = 48*(4+16)/12 = 80.
+    assert(approx(I_b.c0.x, f32(208.0), f32(0.05)))
+    assert(approx(I_b.c1.y, f32(160.0), f32(0.05)))
+    assert(approx(I_b.c2.z, f32(80.0), f32(0.05)))
+    assert(approx(I_b.c0.y, f32(0.0), f32(1.0e-3)))
+    assert(approx(I_b.c0.z, f32(0.0), f32(1.0e-3)))
+    assert(approx(I_b.c1.z, f32(0.0), f32(1.0e-3)))
+
+    // Scaled mass props with density = 2.5.
+    (m_s, _, id_s) := store.compute_mass_props_scaled(bh, f32(2.5))
+    assert(approx(m_s, f32(120.0), f32(1.0e-2)))
+    assert(approx(id_s.x, f32(520.0), f32(0.1)))
+
+    // Right tetrahedron (0,0,0), (1,0,0), (0,1,0), (0,0,1).
+    th := store.hull_from_tetrahedron(
+        Vec3::zero(),
+        Vec3::unit_x(),
+        Vec3::unit_y(),
+        Vec3::unit_z(),
+    )
+    assert(store.is_valid(th))
+    (vol_t, com_t, I_t) := store.compute_mass_props(th)
+    assert(approx(vol_t, f32(1.0 / 6.0), f32(1.0e-4)))
+    assert(approx_vec3(com_t, Vec3::splat(f32(0.25)), f32(1.0e-4)))
+    assert(approx(I_t.c0.x, f32(0.0125), f32(1.0e-4)))
+    assert(approx(I_t.c1.y, f32(0.0125), f32(1.0e-4)))
+    assert(approx(I_t.c2.z, f32(0.0125), f32(1.0e-4)))
+    assert(approx(I_t.c0.y, f32(1.0 / 480.0), f32(1.0e-4)))
+
+    // Octahedron (rx=1, ry=2, rz=3): V = 4/3 * 6 = 8, Ixx = 8*(4+9)/10 = 10.4.
+    oh := store.hull_from_octahedron(f32(1.0), f32(2.0), f32(3.0))
+    assert(store.is_valid(oh))
+    (vol_o, com_o, I_o) := store.compute_mass_props(oh)
+    assert(approx(vol_o, f32(8.0), f32(1.0e-3)))
+    assert(approx_vec3(com_o, Vec3::zero(), f32(1.0e-4)))
+    assert(approx(I_o.c0.x, f32(10.4), f32(1.0e-2)))
+    assert(approx(I_o.c1.y, f32(8.0), f32(1.0e-2)))
+    assert(approx(I_o.c2.z, f32(4.0), f32(1.0e-2)))
+
+    // World AABB exactness check for rotated box hull.
+    xf := Transform::new(
+        Vec3::new(f32(2.0), f32(-1.0), f32(3.0)),
+        Quat::from_axis_angle(Vec3::new(f32(1.0), f32(1.0), f32(0.0)).normalize(), f32(0.7)),
+    )
+    aabb := store.world_aabb(bh, &xf)
+    box_s := Shape::box_shape(f32(1.0), f32(2.0), f32(3.0))
+    ref_aabb := box_s.compute_aabb(xf.pos, xf.rot)
+    assert(approx(aabb.min.x(), ref_aabb.min.x(), f32(1.0e-4)))
+    assert(approx(aabb.min.y(), ref_aabb.min.y(), f32(1.0e-4)))
+    assert(approx(aabb.min.z(), ref_aabb.min.z(), f32(1.0e-4)))
+    assert(approx(aabb.max.x(), ref_aabb.max.x(), f32(1.0e-4)))
+    assert(approx(aabb.max.y(), ref_aabb.max.y(), f32(1.0e-4)))
+    assert(approx(aabb.max.z(), ref_aabb.max.z(), f32(1.0e-4)))
+}
+
+@test fn convex_quickhull_and_degenerate_inputs() {
+    mut store := ConvexHullStore::new()
+
+    // Cube corners + interior points + duplicate corner -> merges into 6 quad faces!
+    pts: []Vec3 = [
+        Vec3::new(f32(-1.0), f32(-1.0), f32(-1.0)),
+        Vec3::new(f32(1.0), f32(-1.0), f32(-1.0)),
+        Vec3::new(f32(1.0), f32(1.0), f32(-1.0)),
+        Vec3::new(f32(-1.0), f32(1.0), f32(-1.0)),
+        Vec3::new(f32(-1.0), f32(-1.0), f32(1.0)),
+        Vec3::new(f32(1.0), f32(-1.0), f32(1.0)),
+        Vec3::new(f32(1.0), f32(1.0), f32(1.0)),
+        Vec3::new(f32(-1.0), f32(1.0), f32(1.0)),
+        Vec3::zero(),
+        Vec3::new(f32(0.2), f32(-0.3), f32(0.4)),
+        Vec3::new(f32(1.0), f32(1.0), f32(1.0)), // duplicate
+    ]
+    qh := store.hull_from_points(&pts)
+    assert(store.is_valid(qh))
+    h := store.get(qh)
+    assert(h.vert_count == u32(8))
+    assert(h.face_count == u32(6))
+    assert(approx(h.volume, f32(8.0), f32(1.0e-3)))
+
+    // Degenerate clouds must return INVALID_INDEX.
+    few: []Vec3 = [Vec3::zero(), Vec3::unit_x(), Vec3::unit_y()]
+    assert(store.hull_from_points(&few) == INVALID_INDEX)
+
+    collinear: []Vec3 = [
+        Vec3::new(f32(0.0), f32(0.0), f32(0.0)),
+        Vec3::new(f32(1.0), f32(1.0), f32(1.0)),
+        Vec3::new(f32(2.0), f32(2.0), f32(2.0)),
+        Vec3::new(f32(3.0), f32(3.0), f32(3.0)),
+    ]
+    assert(store.hull_from_points(&collinear) == INVALID_INDEX)
+
+    coplanar: []Vec3 = [
+        Vec3::new(f32(0.0), f32(0.0), f32(0.0)),
+        Vec3::new(f32(1.0), f32(0.0), f32(0.0)),
+        Vec3::new(f32(1.0), f32(0.0), f32(1.0)),
+        Vec3::new(f32(0.0), f32(0.0), f32(1.0)),
+    ]
+    assert(store.hull_from_points(&coplanar) == INVALID_INDEX)
+
+    assert(store.hull_from_box(Vec3::new(f32(0.0), f32(1.0), f32(1.0))) == INVALID_INDEX)
+    assert(store.hull_from_box(Vec3::new(f32(-1.0), f32(1.0), f32(1.0))) == INVALID_INDEX)
+    assert(store.hull_from_octahedron(f32(1.0), f32(0.0), f32(1.0)) == INVALID_INDEX)
+    assert(store.hull_from_tetrahedron(Vec3::zero(), Vec3::unit_x(), Vec3::unit_z(), Vec3::new(f32(1.0), f32(0.0), f32(1.0))) == INVALID_INDEX)
+
+    // Invalid NaN cloud.
+    nan_v := f32(0.0) / f32(0.0)
+    nans: []Vec3 = [
+        Vec3::new(nan_v, f32(0.0), f32(0.0)),
+        Vec3::new(f32(1.0), f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.0), f32(1.0), f32(0.0)),
+        Vec3::new(f32(0.0), f32(0.0), f32(1.0)),
+    ]
+    assert(store.hull_from_points(&nans) == INVALID_INDEX)
+}
+
+@test fn convex_gjk_epa_vs_analytic_box_and_sphere() {
+    mut store := ConvexHullStore::new()
+    unit_box_h := store.hull_from_box(Vec3::splat(f32(0.5)))
+    big_box_h := store.hull_from_box(Vec3::splat(f32(2.0)))
+
+    hb := Shape::convex_hull(unit_box_h)
+    bb := Shape::box_shape(f32(0.5), f32(0.5), f32(0.5))
+    sp := Shape::sphere(f32(0.5))
+
+    // Disjoint Box-Box distance check.
+    xf_a := Transform::new(Vec3::zero(), Quat::identity())
+    xf_b := Transform::new(Vec3::new(f32(2.25), f32(0.0), f32(0.0)), Quat::identity())
+    assert(!gjk_intersect(&hb, &xf_a, &bb, &xf_b, &store, Vec3::unit_x()))
+    gd := gjk_distance(&hb, &xf_a, &bb, &xf_b, &store, Vec3::unit_x())
+    assert(!gd.intersecting)
+    assert(approx(gd.distance, f32(1.25), f32(1.0e-3)))
+    assert(gd.normal.x > f32(0.99))
+
+    // Shallow Box-Box overlap vs analytic depth 0.3 along +X.
+    xf_ov := Transform::new(Vec3::new(f32(0.7), f32(0.0), f32(0.0)), Quat::identity())
+    assert(gjk_intersect(&hb, &xf_a, &hb, &xf_ov, &store, Vec3::unit_x()))
+    epa := epa_penetration(&hb, &xf_a, &hb, &xf_ov, &store, Vec3::unit_x())
+    assert(epa.valid)
+    assert(approx(epa.depth, f32(0.3), f32(1.0e-2)))
+    assert(epa.normal.x > f32(0.99))
+    assert(approx(epa.point_a.sub(epa.point_b).dot(epa.normal), epa.depth, f32(1.0e-2)))
+
+    // Deep containment: small unit box completely inside big 4x4x4 box offset toward +Y.
+    big_s := Shape::convex_hull(big_box_h)
+    xf_small := Transform::new(Vec3::new(f32(0.0), f32(1.0), f32(0.0)), Quat::identity())
+    epa_deep := epa_penetration(&big_s, &xf_a, &hb, &xf_small, &store, Vec3::unit_y())
+    assert(epa_deep.valid)
+    // Top of big box is +2.0; bottom of small box is +0.5 -> minimum exit along +Y is 1.5.
+    assert(approx(epa_deep.depth, f32(1.5), f32(1.0e-2)))
+    assert(epa_deep.normal.y > f32(0.99))
+
+    // Sphere vs Box shallow corner distance.
+    xf_corner := Transform::new(Vec3::new(f32(1.0), f32(1.0), f32(1.0)), Quat::identity())
+    gd_sb := gjk_distance(&hb, &xf_a, &sp, &xf_corner, &store, Vec3::zero())
+    expected_corner_dist := f32(0.75).sqrt() - f32(0.5)
+    assert(!gd_sb.intersecting)
+    assert(approx(gd_sb.distance, expected_corner_dist, f32(1.0e-3)))
+
+    // Sphere vs Box shallow penetration on +X face (distance = 0.25, radius = 0.5 -> depth = 0.25).
+    xf_sp_in := Transform::new(Vec3::new(f32(0.75), f32(0.0), f32(0.0)), Quat::identity())
+    epa_sb := epa_penetration(&hb, &xf_a, &sp, &xf_sp_in, &store, Vec3::unit_x())
+    assert(epa_sb.valid)
+    assert(approx(epa_sb.depth, f32(0.25), f32(1.0e-2)))
+    assert(epa_sb.normal.x > f32(0.99))
+
+    // Sphere center deeply inside Box!
+    xf_sp_deep := Transform::new(Vec3::new(f32(0.3), f32(0.0), f32(0.0)), Quat::identity())
+    epa_sb_deep := epa_penetration(&hb, &xf_a, &sp, &xf_sp_deep, &store, Vec3::unit_x())
+    assert(epa_sb_deep.valid)
+    // Sphere center is 0.2 inside +X face -> depth = 0.2 + 0.5 = 0.7!
+    assert(approx(epa_sb_deep.depth, f32(0.7), f32(1.0e-2)))
+    assert(epa_sb_deep.normal.x > f32(0.99))
+
+    // Tangent / coplanar touching boxes (gap = 0).
+    xf_touch := Transform::new(Vec3::new(f32(1.0), f32(0.0), f32(0.0)), Quat::identity())
+    epa_touch := epa_penetration(&hb, &xf_a, &hb, &xf_touch, &store, Vec3::unit_x())
+    assert(epa_touch.valid)
+    assert(epa_touch.depth >= f32(0.0) && epa_touch.depth <= f32(1.0e-2))
+    assert(is_finite_vec3(epa_touch.normal))
+}
+
+@test fn convex_manifolds_clipping_plane_symmetry_and_fuzz() {
+    mut store := ConvexHullStore::new()
+    box_h := store.hull_from_box(Vec3::splat(f32(0.5)))
+    oct_h := store.hull_from_octahedron(f32(0.6), f32(0.6), f32(0.6))
+
+    // Stacked rotated box hull on box hull -> 4 coplanar contacts!
+    xf_base := Transform::new(Vec3::zero(), Quat::identity())
+    xf_top := Transform::new(
+        Vec3::new(f32(0.0), f32(0.95), f32(0.0)),
+        Quat::from_axis_angle(Vec3::unit_y(), f32(0.78539816)),
+    )
+    mut m := ContactManifold::empty()
+    assert(collide_convex_convex(box_h, &xf_base, box_h, &xf_top, &store, f32(0.0), &mut m))
+    assert(m.count == u32(4))
+    assert(m.normal.y > f32(0.99))
+    assert_finite_manifold(&m)
+    for i in 0..usize(m.count) {
+        assert(approx(m.points[i].penetration, f32(0.05), f32(1.0e-2)))
+    }
+
+    // Symmetry check: collide(A, B) normal ~= -collide(B, A) normal.
+    mut m_rev := ContactManifold::empty()
+    assert(collide_convex_convex(box_h, &xf_top, box_h, &xf_base, &store, f32(0.0), &mut m_rev))
+    assert(m_rev.count == u32(4))
+    assert(m_rev.normal.y < f32(-0.99))
+    assert_finite_manifold(&m_rev)
+
+    // Deterministic feature IDs across repeated calls.
+    mut m2 := ContactManifold::empty()
+    assert(collide_convex_convex(box_h, &xf_base, box_h, &xf_top, &store, f32(0.0), &mut m2))
+    assert(m2.count == m.count)
+    for i in 0..usize(m.count) {
+        assert(m2.points[i].feature_id == m.points[i].feature_id)
+    }
+
+    // Hull vs Plane (and Plane vs Hull flipped).
+    hs := Shape::convex_hull(box_h)
+    pl := Shape::plane(Vec3::unit_y(), f32(0.0))
+    xf_pl := Transform::identity()
+    xf_drop := Transform::new(Vec3::new(f32(0.0), f32(0.45), f32(0.0)), Quat::identity())
+    mut mp := ContactManifold::empty()
+    assert(collide_convex_shape(&hs, &xf_drop, &pl, &xf_pl, &store, f32(0.0), &mut mp))
+    assert(mp.count == u32(4))
+    assert(mp.normal.y < f32(-0.99)) // A (hull) -> B (plane) points into plane
+    assert_finite_manifold(&mp)
+    assert(approx(mp.points[0].penetration, f32(0.05), f32(1.0e-3)))
+
+    mut mp_rev := ContactManifold::empty()
+    assert(collide_convex_shape(&pl, &xf_pl, &hs, &xf_drop, &store, f32(0.0), &mut mp_rev))
+    assert(mp_rev.count == u32(4))
+    assert(mp_rev.normal.y > f32(0.99)) // A (plane) -> B (hull) points upward
+    assert_finite_manifold(&mp_rev)
+
+    // Speculative contact check when separated by 0.015 <= spec_dist 0.05.
+    xf_gap := Transform::new(Vec3::new(f32(1.015), f32(0.0), f32(0.0)), Quat::identity())
+    mut ms := ContactManifold::empty()
+    assert(collide_convex_convex(box_h, &xf_base, box_h, &xf_gap, &store, f32(0.05), &mut ms))
+    assert(ms.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) != u32(0))
+    assert(ms.points[0].penetration < f32(0.0))
+    assert(approx(ms.points[0].penetration, f32(-0.015), f32(2.0e-3)))
+    assert_finite_manifold(&ms)
+
+    // Randomized fuzz test: zero NaN/Inf, valid contact projections across 120 pairs.
+    mut rng := Rng::new(u32(0xC09F5E01))
+    cap_s := Shape::capsule(f32(0.3), f32(0.5))
+    oct_s := Shape::convex_hull(oct_h)
+    for _i in 0..120 {
+        xfa := Transform::new(rng.next_vec3(f32(-0.6), f32(0.6)), rng.next_quat())
+        xfb := Transform::new(rng.next_vec3(f32(-0.6), f32(0.6)), rng.next_quat())
+        mut mf := ContactManifold::empty()
+        if collide_convex_shape(&oct_s, &xfa, &hs, &xfb, &store, f32(0.0), &mut mf) {
+            assert_finite_manifold(&mf)
+        }
+        mut mc := ContactManifold::empty()
+        if collide_convex_shape(&oct_s, &xfa, &cap_s, &xfb, &store, f32(0.0), &mut mc) {
+            assert_finite_manifold(&mc)
+        }
+    }
+}
+
+@test fn convex_raycast_all_shapes() {
+    mut store := ConvexHullStore::new()
+    box_h := store.hull_from_box(Vec3::new(f32(1.0), f32(1.0), f32(1.0)))
+    oct_h := store.hull_from_octahedron(f32(1.0), f32(1.0), f32(1.0))
+
+    xf_id := Transform::identity()
+    sp := Shape::sphere(f32(1.0))
+    bx := Shape::box_shape(f32(1.0), f32(1.0), f32(1.0))
+    cp := Shape::capsule(f32(0.5), f32(1.0))
+    pl := Shape::plane(Vec3::unit_y(), f32(0.0))
+    hs := Shape::convex_hull(box_h)
+    os := Shape::convex_hull(oct_h)
+
+    // Sphere: outside hit, inside hit, miss, behind, non-unit dir.
+    h_sp := raycast_shape(&sp, &xf_id, &store, Vec3::new(f32(-5.0), f32(0.0), f32(0.0)), Vec3::unit_x(), f32(10.0))
+    assert(h_sp.hit && approx(h_sp.t, f32(4.0), f32(1.0e-4)) && h_sp.normal.x < f32(-0.99))
+    h_sp_nu := raycast_shape(&sp, &xf_id, &store, Vec3::new(f32(-5.0), f32(0.0), f32(0.0)), Vec3::new(f32(2.0), f32(0.0), f32(0.0)), f32(10.0))
+    assert(h_sp_nu.hit && approx(h_sp_nu.t, f32(2.0), f32(1.0e-4)) && approx_vec3(h_sp_nu.point, Vec3::new(f32(-1.0), f32(0.0), f32(0.0)), f32(1.0e-4)))
+    h_sp_in := raycast_shape(&sp, &xf_id, &store, Vec3::new(f32(0.2), f32(0.0), f32(0.0)), Vec3::unit_x(), f32(10.0))
+    assert(h_sp_in.hit && approx(h_sp_in.t, f32(0.0), f32(1.0e-5)) && h_sp_in.normal.x > f32(0.99))
+    assert(!raycast_shape(&sp, &xf_id, &store, Vec3::new(f32(-5.0), f32(2.0), f32(0.0)), Vec3::unit_x(), f32(10.0)).hit)
+    assert(!raycast_shape(&sp, &xf_id, &store, Vec3::new(f32(5.0), f32(0.0), f32(0.0)), Vec3::unit_x(), f32(10.0)).hit)
+    assert(!raycast_shape(&sp, &xf_id, &store, Vec3::new(f32(-5.0), f32(0.0), f32(0.0)), Vec3::unit_x(), f32(2.0)).hit)
+
+    // Box (rotated 45 deg about Y): ray along -X hits at sqrt(2).
+    xf_rot := Transform::new(Vec3::zero(), Quat::from_axis_angle(Vec3::unit_y(), f32(0.78539816)))
+    h_bx := raycast_shape(&bx, &xf_rot, &store, Vec3::new(f32(5.0), f32(0.0), f32(0.0)), Vec3::unit_x().neg(), f32(10.0))
+    assert(h_bx.hit && approx(h_bx.t, f32(5.0) - f32(2.0).sqrt(), f32(1.0e-3)))
+    assert(h_bx.normal.x > f32(0.5))
+    // Parallel miss outside box vs inside box.
+    assert(!raycast_shape(&bx, &xf_id, &store, Vec3::new(f32(2.0), f32(0.0), f32(-5.0)), Vec3::unit_z(), f32(10.0)).hit)
+    h_bx_in := raycast_shape(&bx, &xf_id, &store, Vec3::new(f32(0.8), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(10.0))
+    assert(h_bx_in.hit && approx(h_bx_in.t, f32(0.0), f32(1.0e-5)) && h_bx_in.normal.x > f32(0.99))
+
+    // Capsule: cylinder body, top cap, parallel axial ray, inside start.
+    h_cp_cyl := raycast_shape(&cp, &xf_id, &store, Vec3::new(f32(-3.0), f32(0.3), f32(0.0)), Vec3::unit_x(), f32(10.0))
+    assert(h_cp_cyl.hit && approx(h_cp_cyl.t, f32(2.5), f32(1.0e-4)) && h_cp_cyl.normal.x < f32(-0.99))
+    h_cp_cap := raycast_shape(&cp, &xf_id, &store, Vec3::new(f32(0.0), f32(4.0), f32(0.0)), Vec3::unit_y().neg(), f32(10.0))
+    assert(h_cp_cap.hit && approx(h_cp_cap.t, f32(2.5), f32(1.0e-4)) && h_cp_cap.normal.y > f32(0.99))
+    h_cp_in := raycast_shape(&cp, &xf_id, &store, Vec3::new(f32(0.0), f32(0.0), f32(0.2)), Vec3::unit_z(), f32(10.0))
+    assert(h_cp_in.hit && approx(h_cp_in.t, f32(0.0), f32(1.0e-5)))
+
+    // Plane: downward hit, parallel miss, upward away miss, below/inside hit.
+    h_pl := raycast_shape(&pl, &xf_id, &store, Vec3::new(f32(1.0), f32(3.0), f32(-2.0)), Vec3::unit_y().neg(), f32(10.0))
+    assert(h_pl.hit && approx(h_pl.t, f32(3.0), f32(1.0e-4)) && h_pl.normal.y > f32(0.99))
+    assert(!raycast_shape(&pl, &xf_id, &store, Vec3::new(f32(0.0), f32(1.0), f32(0.0)), Vec3::unit_x(), f32(10.0)).hit)
+    assert(!raycast_shape(&pl, &xf_id, &store, Vec3::new(f32(0.0), f32(1.0), f32(0.0)), Vec3::unit_y(), f32(10.0)).hit)
+    h_pl_in := raycast_shape(&pl, &xf_id, &store, Vec3::new(f32(0.0), f32(-0.5), f32(0.0)), Vec3::unit_y(), f32(10.0))
+    assert(h_pl_in.hit && approx(h_pl_in.t, f32(0.0), f32(1.0e-5)))
+
+    // ConvexHull (box hull + octahedron hull).
+    h_hs := raycast_shape(&hs, &xf_rot, &store, Vec3::new(f32(5.0), f32(0.0), f32(0.0)), Vec3::unit_x().neg(), f32(10.0))
+    assert(h_hs.hit && approx(h_hs.t, h_bx.t, f32(1.0e-3)) && approx_vec3(h_hs.normal, h_bx.normal, f32(1.0e-3)))
+    h_os := raycast_shape(&os, &xf_id, &store, Vec3::new(f32(0.0), f32(3.0), f32(0.0)), Vec3::unit_y().neg(), f32(10.0))
+    assert(h_os.hit && approx(h_os.t, f32(2.0), f32(1.0e-3)) && h_os.normal.y > f32(0.5))
+    h_os_in := raycast_shape(&os, &xf_id, &store, Vec3::new(f32(0.1), f32(0.1), f32(0.1)), Vec3::unit_x(), f32(10.0))
+    assert(h_os_in.hit && approx(h_os_in.t, f32(0.0), f32(1.0e-5)) && is_finite_vec3(h_os_in.normal))
+
+    // Degenerate zero-dir and NaN inputs return miss.
+    assert(!raycast_shape(&sp, &xf_id, &store, Vec3::zero(), Vec3::zero(), f32(10.0)).hit)
+    nan_v := f32(0.0) / f32(0.0)
+    assert(!raycast_shape(&bx, &xf_id, &store, Vec3::new(nan_v, f32(0.0), f32(0.0)), Vec3::unit_x(), f32(10.0)).hit)
+}
+
+@test fn convex_extra_quickhull_offset_and_edge_cases() {
+    mut store := ConvexHullStore::new()
+    mut rng := Rng::new(u32(0x1234ABCD))
+
+    // 32-point randomized unit-sphere point cloud Quickhull.
+    mut sph_pts: []Vec3 = []
+    for _i in 0..32 {
+        v := rng.next_vec3(f32(-1.0), f32(1.0)).normalize_or_zero()
+        if v.length_sq() > f32(0.5) {
+            sph_pts.push(v)
+        }
+    }
+    sph_h := store.hull_from_points(&sph_pts)
+    assert(store.is_valid(sph_h))
+    sh := store.get(sph_h)
+    assert(sh.volume > f32(0.5) && sh.volume < f32(4.2))
+    assert(sh.face_count >= u32(4))
+
+    // Offset box cloud centered at (50, -30, 20) checks p_ref numerical stability.
+    offset := Vec3::new(f32(50.0), f32(-30.0), f32(20.0))
+    mut off_pts: []Vec3 = [
+        offset.add(Vec3::new(f32(-1.0), f32(-1.0), f32(-1.0))),
+        offset.add(Vec3::new(f32(1.0), f32(-1.0), f32(-1.0))),
+        offset.add(Vec3::new(f32(1.0), f32(1.0), f32(-1.0))),
+        offset.add(Vec3::new(f32(-1.0), f32(1.0), f32(-1.0))),
+        offset.add(Vec3::new(f32(-1.0), f32(-1.0), f32(1.0))),
+        offset.add(Vec3::new(f32(1.0), f32(-1.0), f32(1.0))),
+        offset.add(Vec3::new(f32(1.0), f32(1.0), f32(1.0))),
+        offset.add(Vec3::new(f32(-1.0), f32(1.0), f32(1.0))),
+    ]
+    off_h := store.hull_from_points(&off_pts)
+    assert(store.is_valid(off_h))
+    (off_vol, off_com, off_i) := store.compute_mass_props(off_h)
+    assert(approx(off_vol, f32(8.0), f32(1.0e-2)))
+    assert(approx_vec3(off_com, offset, f32(1.0e-2)))
+    // 2x2x2 cube mass 8 -> I = 8*(4+4)/12 = 16/3 = 5.3333.
+    assert(approx(off_i.c0.x, f32(16.0 / 3.0), f32(0.05)))
+    assert(approx(off_i.c1.y, f32(16.0 / 3.0), f32(0.05)))
+    assert(approx(off_i.c2.z, f32(16.0 / 3.0), f32(0.05)))
+
+    // Deep Capsule vs ConvexHull (capsule core segment intersects box core).
+    box_h := store.hull_from_box(Vec3::splat(f32(1.0)))
+    hs := Shape::convex_hull(box_h)
+    cap := Shape::capsule(f32(0.3), f32(0.6))
+    xf_a := Transform::identity()
+    xf_cap := Transform::new(Vec3::new(f32(0.8), f32(0.0), f32(0.0)), Quat::identity())
+    mut mc := ContactManifold::empty()
+    assert(collide_convex_shape(&hs, &xf_a, &cap, &xf_cap, &store, f32(0.0), &mut mc))
+    assert_finite_manifold(&mc)
+    // Capsule core is 0.2 inside +X face -> total penetration = 0.2 + 0.3 = 0.5.
+    assert(approx(mc.points[0].penetration, f32(0.5), f32(2.0e-2)))
+    assert(mc.normal.x > f32(0.95))
+
+    // Rotated BoxHull vs BoxHull: rotated 30 deg around Y, overlapped along rotated +X.
+    q30 := Quat::from_axis_angle(Vec3::unit_y(), f32(0.52359878))
+    ax_rot := q30.rotate_vec3(Vec3::unit_x())
+    xf_ra := Transform::new(Vec3::zero(), q30)
+    xf_rb := Transform::new(ax_rot.scale(f32(1.7)), q30)
+    mut mr := ContactManifold::empty()
+    assert(collide_convex_convex(box_h, &xf_ra, box_h, &xf_rb, &store, f32(0.0), &mut mr))
+    assert(mr.count == u32(4))
+    assert(mr.normal.dot(ax_rot) > f32(0.99))
+    assert_finite_manifold(&mr)
+    assert(approx(mr.points[0].penetration, f32(0.3), f32(1.0e-2)))
+
+    // Sphere-cast non-unit dir and grazing edge hit on rotated box.
+    bx := Shape::box_shape(f32(1.0), f32(1.0), f32(1.0))
+    sc_nu := sphere_cast_shape(&bx, &xf_a, &store, Vec3::new(f32(0.0), f32(5.0), f32(0.0)), f32(0.5), Vec3::new(f32(0.0), f32(-2.0), f32(0.0)), f32(10.0))
+    assert(sc_nu.hit && approx(sc_nu.t, f32(1.75), f32(1.0e-3)))
+    sc_edge := sphere_cast_shape(&bx, &xf_a, &store, Vec3::new(f32(-5.0), f32(1.4), f32(0.0)), f32(0.5), Vec3::unit_x(), f32(10.0))
+    // Sphere hits edge (-1, 1, 0) when center x = -1 - sqrt(0.5^2 - 0.4^2) = -1.3 -> t = 3.7.
+    assert(sc_edge.hit && approx(sc_edge.t, f32(3.7), f32(5.0e-3)))
+}
+
+@test fn convex_verifier_regressions() {
+    mut store := ConvexHullStore::new()
+    box_h := store.hull_from_box(Vec3::splat(f32(0.5)))
+    hs := Shape::convex_hull(box_h)
+
+    // 1. Shallow overlap (0.5 mm - 5 mm) with angled init_dir must be detected as penetration,
+    //    NOT falsely terminated early as a gap by GJK tolerance.
+    xf_a := Transform::identity()
+    angled := Vec3::new(f32(1.0), f32(0.05), f32(0.02)).normalize()
+    depths: [f32; 3] = [f32(0.0005), f32(0.002), f32(0.005)]
+    for di in 0..usize(3) {
+        d := depths[di]
+        xf_b := Transform::new(Vec3::new(f32(1.0) - d, f32(0.0), f32(0.0)), Quat::identity())
+        gd := gjk_distance(&hs, &xf_a, &hs, &xf_b, &store, angled)
+        assert(gd.intersecting)
+        epa := epa_penetration(&hs, &xf_a, &hs, &xf_b, &store, angled)
+        assert(epa.valid && approx(epa.depth, d, f32(1.0e-3)))
+        mut m := ContactManifold::empty()
+        assert(collide_convex_shape(&hs, &xf_a, &hs, &xf_b, &store, f32(0.02), &mut m))
+        assert(m.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) == u32(0))
+        assert(m.points[0].penetration > f32(0.0))
+        assert(approx(m.points[0].penetration, d, f32(1.0e-3)))
+    }
+
+    // 2. Reusing a ContactManifold after a speculative hit must clear MANIFOLD_FLAG_SPECULATIVE.
+    mut reused := ContactManifold::empty()
+    xf_spec := Transform::new(Vec3::new(f32(1.01), f32(0.0), f32(0.0)), Quat::identity())
+    assert(collide_convex_shape(&hs, &xf_a, &hs, &xf_spec, &store, f32(0.05), &mut reused))
+    assert(reused.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) != u32(0))
+    xf_hit := Transform::new(Vec3::new(f32(0.9), f32(0.0), f32(0.0)), Quat::identity())
+    assert(collide_convex_shape(&hs, &xf_a, &hs, &xf_hit, &store, f32(0.05), &mut reused))
+    assert(reused.flags.bit_and(MANIFOLD_FLAG_SPECULATIVE) == u32(0))
+    assert(reused.points[0].penetration > f32(0.05))
+
+    // 3. Failed add_hull with degenerate faces must not leak into arena arrays.
+    v_len_before := store.vertices.len
+    fn_len_before := store.face_normals.len
+    fi_len_before := store.face_indices.len
+    ea_len_before := store.edge_a.len
+    deg_verts: []Vec3 = [
+        Vec3::zero(),
+        Vec3::unit_x(),
+        Vec3::new(f32(2.0), f32(0.0), f32(0.0)),
+        Vec3::new(f32(3.0), f32(0.0), f32(0.0)),
+    ]
+    deg_idx: []u32 = [
+        u32(0), u32(1), u32(2),
+        u32(0), u32(2), u32(3),
+        u32(1), u32(2), u32(3),
+        u32(0), u32(1), u32(3),
+    ]
+    deg_sizes: []u32 = [u32(3), u32(3), u32(3), u32(3)]
+    assert(store.add_hull(&deg_verts, &deg_idx, &deg_sizes) == INVALID_INDEX)
+    assert(store.vertices.len == v_len_before)
+    assert(store.face_normals.len == fn_len_before)
+    assert(store.face_indices.len == fi_len_before)
+    assert(store.edge_a.len == ea_len_before)
+
+    // 4. Long-distance grazing raycasts on Sphere & Capsule must avoid b^2 - c cancellation.
+    //    At distance 95 m with radius 0.35 m and closest approach 0.3502 m (0.2 mm miss),
+    //    naive c = |oc|^2 - r^2 loses ~13 bits and can falsely hit.
+    far_sp := Shape::sphere(f32(0.35))
+    far_cp := Shape::capsule(f32(0.35), f32(0.5))
+    xf_far := Transform::new(Vec3::new(f32(95.0), f32(0.0), f32(0.0)), Quat::identity())
+    assert(!raycast_shape(&far_sp, &xf_far, &store, Vec3::new(f32(0.0), f32(0.3502), f32(0.0)), Vec3::unit_x(), f32(150.0)).hit)
+    assert(!raycast_shape(&far_cp, &xf_far, &store, Vec3::new(f32(0.0), f32(0.0), f32(0.3502)), Vec3::unit_x(), f32(150.0)).hit)
+    assert(!raycast_shape(&far_cp, &xf_far, &store, Vec3::new(f32(0.0), f32(0.8502), f32(0.0)), Vec3::unit_x(), f32(150.0)).hit)
+    // True hit at 95 m offset by 0.21 m -> t = 95 - sqrt(0.35^2 - 0.21^2) = 95 - 0.28 = 94.72.
+    hs_far := raycast_shape(&far_sp, &xf_far, &store, Vec3::new(f32(0.0), f32(0.21), f32(0.0)), Vec3::unit_x(), f32(150.0))
+    hc_far := raycast_shape(&far_cp, &xf_far, &store, Vec3::new(f32(0.0), f32(0.0), f32(0.21)), Vec3::unit_x(), f32(150.0))
+    ht_far := raycast_shape(&far_cp, &xf_far, &store, Vec3::new(f32(0.0), f32(0.71), f32(0.0)), Vec3::unit_x(), f32(150.0))
+    assert(hs_far.hit && approx(hs_far.t, f32(94.72), f32(1.0e-3)))
+    assert(hc_far.hit && approx(hc_far.t, f32(94.72), f32(1.0e-3)))
+    assert(ht_far.hit && approx(ht_far.t, f32(94.72), f32(1.0e-3)))
+}
+
+@test fn convex_sphere_cast_all_shapes() {
+    mut store := ConvexHullStore::new()
+    box_h := store.hull_from_box(Vec3::splat(f32(1.0)))
+
+    xf_id := Transform::identity()
+    sp := Shape::sphere(f32(1.0))
+    bx := Shape::box_shape(f32(1.0), f32(1.0), f32(1.0))
+    cp := Shape::capsule(f32(0.5), f32(1.0))
+    pl := Shape::plane(Vec3::unit_y(), f32(0.0))
+    hs := Shape::convex_hull(box_h)
+    r := f32(0.5)
+
+    // Sphere vs Plane.
+    sc_pl := sphere_cast_shape(&pl, &xf_id, &store, Vec3::new(f32(0.0), f32(4.0), f32(0.0)), r, Vec3::unit_y().neg(), f32(10.0))
+    assert(sc_pl.hit && approx(sc_pl.t, f32(3.5), f32(1.0e-4)))
+    assert(approx(sc_pl.point.y, f32(0.0), f32(1.0e-4)) && sc_pl.normal.y > f32(0.99))
+    sc_pl_ov := sphere_cast_shape(&pl, &xf_id, &store, Vec3::new(f32(0.0), f32(0.25), f32(0.0)), r, Vec3::unit_y().neg(), f32(10.0))
+    assert(sc_pl_ov.hit && approx(sc_pl_ov.t, f32(0.0), f32(1.0e-5)))
+    assert(!sphere_cast_shape(&pl, &xf_id, &store, Vec3::new(f32(0.0), f32(4.0), f32(0.0)), r, Vec3::unit_x(), f32(10.0)).hit)
+
+    // Sphere vs Sphere.
+    sc_sp := sphere_cast_shape(&sp, &xf_id, &store, Vec3::new(f32(-5.0), f32(0.0), f32(0.0)), r, Vec3::unit_x(), f32(10.0))
+    assert(sc_sp.hit && approx(sc_sp.t, f32(3.5), f32(1.0e-4)))
+    assert(approx_vec3(sc_sp.point, Vec3::new(f32(-1.0), f32(0.0), f32(0.0)), f32(1.0e-4)))
+    assert(!sphere_cast_shape(&sp, &xf_id, &store, Vec3::new(f32(-5.0), f32(1.6), f32(0.0)), r, Vec3::unit_x(), f32(10.0)).hit)
+
+    // Sphere vs Box: face hit and exact corner miss (naive inflated-slab would falsely hit!).
+    sc_bx := sphere_cast_shape(&bx, &xf_id, &store, Vec3::new(f32(0.0), f32(5.0), f32(0.0)), r, Vec3::unit_y().neg(), f32(10.0))
+    assert(sc_bx.hit && approx(sc_bx.t, f32(3.5), f32(1.0e-3)) && sc_bx.normal.y > f32(0.99))
+    // Sphere passes diagonally past corner (1, 1, 0) at distance sqrt(0.4^2 + 0.4^2) = 0.5657 > 0.5!
+    // Naive expanded AABB [-1.5, 1.5]^3 would falsely hit because x=1.4, y=1.4 are both <= 1.5!
+    sc_corner_miss := sphere_cast_shape(&bx, &xf_id, &store, Vec3::new(f32(1.4), f32(1.4), f32(-5.0)), r, Vec3::unit_z(), f32(10.0))
+    assert(!sc_corner_miss.hit)
+    // Now hit corner (1, 1, 0) diagonally from (3, 3, 0) along (-1, -1, 0).
+    diag_dir := Vec3::new(f32(-1.0), f32(-1.0), f32(0.0)).normalize()
+    sc_corner_hit := sphere_cast_shape(&bx, &xf_id, &store, Vec3::new(f32(3.0), f32(3.0), f32(0.0)), r, diag_dir, f32(10.0))
+    expected_corner_t := f32(8.0).sqrt() - r
+    assert(sc_corner_hit.hit && approx(sc_corner_hit.t, expected_corner_t, f32(2.0e-3)))
+    assert(approx_vec3(sc_corner_hit.point, Vec3::new(f32(1.0), f32(1.0), f32(0.0)), f32(1.0e-2)))
+
+    // Sphere vs Capsule.
+    sc_cp := sphere_cast_shape(&cp, &xf_id, &store, Vec3::new(f32(-4.0), f32(0.0), f32(0.0)), r, Vec3::unit_x(), f32(10.0))
+    assert(sc_cp.hit && approx(sc_cp.t, f32(3.0), f32(1.0e-4)) && sc_cp.normal.x < f32(-0.99))
+
+    // Sphere vs ConvexHull (box hull) matches Sphere vs Box!
+    sc_hs := sphere_cast_shape(&hs, &xf_id, &store, Vec3::new(f32(0.0), f32(5.0), f32(0.0)), r, Vec3::unit_y().neg(), f32(10.0))
+    assert(sc_hs.hit && approx(sc_hs.t, f32(3.5), f32(2.0e-3)) && sc_hs.normal.y > f32(0.99))
+    sc_hs_corner_miss := sphere_cast_shape(&hs, &xf_id, &store, Vec3::new(f32(1.4), f32(1.4), f32(-5.0)), r, Vec3::unit_z(), f32(10.0))
+    assert(!sc_hs_corner_miss.hit)
+
+    // Zero-radius sphere cast matches raycast.
+    sc_zero := sphere_cast_shape(&bx, &xf_id, &store, Vec3::new(f32(0.0), f32(5.0), f32(0.0)), f32(0.0), Vec3::unit_y().neg(), f32(10.0))
+    assert(sc_zero.hit && approx(sc_zero.t, f32(4.0), f32(1.0e-4)))
+}

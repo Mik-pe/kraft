@@ -1,0 +1,320 @@
+capability unsafe
+
+import std.math as math
+import prick.geom.Aabb
+import prick.vec.Vec3
+import ..src.types.{
+    BodyDesc,
+    BodyId,
+    ColliderDesc,
+    ColliderId,
+    JointDesc,
+    Material,
+    PhysicsConfig,
+    Shape,
+    is_finite_f32,
+    is_finite_vec3,
+}
+import ..src.world.PhysicsWorld
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+@test fn world_free_fall_and_plane_bounce() {
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+    mut world := PhysicsWorld::with_config(cfg)
+
+    // Ground plane at y = 0.
+    ground := world.create_body(&BodyDesc::static_body(Vec3::zero()))
+    _ := world.add_collider(ground, &ColliderDesc::with_material(
+        Shape::plane(Vec3::unit_y(), f32(0.0)),
+        Material::new(f32(0.4), f32(0.8), f32(1.0)),
+        ))
+
+    // Free-falling sphere with zero damping dropped from y = 5.0.
+    mut bd := BodyDesc::dynamic(Vec3::new(f32(0.0), f32(5.0), f32(0.0)))
+    bd.linear_damping = f32(0.0)
+    bd.angular_damping = f32(0.0)
+    ball := world.create_body(&bd)
+    _ := world.add_collider(ball, &ColliderDesc::with_material(
+        Shape::sphere(f32(0.5)),
+        Material::new(f32(0.4), f32(0.8), f32(1.0)),
+        ))
+
+    dt := f32(1.0) / f32(60.0)
+    // Before impact (t = 0.5s -> fall 0.5*9.81*0.25 = 1.226m, y ~= 3.77).
+    for _ in 0..30 {
+        _ := world.step(dt)
+    }
+    p_mid := world.get_body_pos(ball)
+    assert(approx(p_mid.y, f32(5.0) - f32(0.5) * f32(9.81) * f32(0.5) * f32(0.5) - f32(0.5) * f32(9.81) * dt * f32(0.5), f32(0.05)))
+
+    // Step through bounce (total 1.4s). Ball must bounce cleanly above y = 1.5 and never fall through y = 0.
+    mut max_after := f32(0.0)
+    mut hit_ground := false
+    for _ in 0..60 {
+        _ := world.step(dt)
+        p := world.get_body_pos(ball)
+        assert(is_finite_vec3(p))
+        assert(p.y >= f32(0.42))
+        if p.y < f32(0.65) { hit_ground = true }
+        if hit_ground && p.y > max_after { max_after = p.y }
+    }
+    assert(hit_ground)
+    assert(max_after > f32(1.8))
+}
+
+@test fn world_box_stack_15_stability() {
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+    mut world := PhysicsWorld::with_config(cfg)
+
+    // Static ground box with top face at y = 0.
+    ground := world.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(-0.5), f32(0.0))))
+    _ := world.add_collider(ground, &ColliderDesc::with_material(
+        Shape::box_shape(f32(20.0), f32(0.5), f32(20.0)),
+        Material::new(f32(0.6), f32(0.0), f32(1.0)),
+        ))
+
+    mut boxes: []BodyId = []
+    for i in 0..15 {
+        mut bd := BodyDesc::dynamic(Vec3::new(f32(0.0), f32(0.5) + f32(i), f32(0.0)))
+        bd.linear_damping = f32(0.0)
+        bd.angular_damping = f32(0.0)
+        bd.allow_sleep = false
+        b := world.create_body(&bd)
+        _ := world.add_collider(b, &ColliderDesc::with_material(
+            Shape::box_shape(f32(0.5), f32(0.5), f32(0.5)),
+            Material::new(f32(0.6), f32(0.0), f32(1.0)),
+            ))
+        boxes.push(b)
+    }
+
+    dt := f32(1.0) / f32(60.0)
+    for _ in 0..360 {
+        _ := world.step(dt)
+    }
+
+    top_p := world.get_body_pos(boxes[14])
+    mut max_drift := f32(0.0)
+    mut max_tilt_deg := f32(0.0)
+    for i in 0..15 {
+        p := world.get_body_pos(boxes[i])
+        q := world.get_body_rot(boxes[i])
+        assert(is_finite_vec3(p))
+        d := (p.x * p.x + p.z * p.z).sqrt()
+        if d > max_drift { max_drift = d }
+        c := (f32(1.0) - f32(2.0) * (q.x() * q.x() + q.z() * q.z())).max(f32(-1.0)).min(f32(1.0))
+        s := (f32(1.0) - c * c).max(f32(0.0)).sqrt()
+        ang := f32(math.atan2(f64(s), f64(c))) * f32(57.2957795)
+        if ang > max_tilt_deg { max_tilt_deg = ang }
+    }
+    assert(top_p.y >= f32(14.0))
+    // Matches Jolt v5.7.0 (0.425m, 2.42 deg) and beats Bullet3 (1.947m, 6.85 deg) at 1 substep, no sleep.
+    assert(max_drift < f32(0.60))
+    assert(max_tilt_deg < f32(5.0))
+
+    // Verify 10-box stack stands tightly intact at default 1 substep, 8 velocity iters, no sleep.
+    mut w10 := PhysicsWorld::with_config(cfg)
+    g10 := w10.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(-0.5), f32(0.0))))
+    _ := w10.add_collider(g10, &ColliderDesc::with_material(
+        Shape::box_shape(f32(20.0), f32(0.5), f32(20.0)),
+        Material::new(f32(0.6), f32(0.0), f32(1.0)),
+        ))
+    mut b10: []BodyId = []
+    for i in 0..10 {
+        mut bd := BodyDesc::dynamic(Vec3::new(f32(0.0), f32(0.5) + f32(i), f32(0.0)))
+        bd.linear_damping = f32(0.0)
+        bd.angular_damping = f32(0.0)
+        bd.allow_sleep = false
+        b := w10.create_body(&bd)
+        _ := w10.add_collider(b, &ColliderDesc::with_material(
+            Shape::box_shape(f32(0.5), f32(0.5), f32(0.5)),
+            Material::new(f32(0.6), f32(0.0), f32(1.0)),
+            ))
+        b10.push(b)
+    }
+    for _ in 0..300 {
+        _ := w10.step(dt)
+    }
+    mut drift10 := f32(0.0)
+    mut tilt10 := f32(0.0)
+    for i in 0..10 {
+        p := w10.get_body_pos(b10[i])
+        q := w10.get_body_rot(b10[i])
+        assert(is_finite_vec3(p))
+        d := (p.x * p.x + p.z * p.z).sqrt()
+        if d > drift10 { drift10 = d }
+        c := (f32(1.0) - f32(2.0) * (q.x() * q.x() + q.z() * q.z())).max(f32(-1.0)).min(f32(1.0))
+        s := (f32(1.0) - c * c).max(f32(0.0)).sqrt()
+        ang := f32(math.atan2(f64(s), f64(c))) * f32(57.2957795)
+        if ang > tilt10 { tilt10 = ang }
+    }
+    assert(w10.get_body_pos(b10[9]).y >= f32(9.0))
+    assert(drift10 < f32(0.25))
+    assert(tilt10 < f32(5.0))
+}
+
+@test fn world_convex_hull_and_compound_colliders() {
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+    mut world := PhysicsWorld::with_config(cfg)
+
+    ground := world.create_body(&BodyDesc::static_body(Vec3::zero()))
+    _ := world.add_collider(ground, &ColliderDesc::with_material(
+        Shape::plane(Vec3::unit_y(), f32(0.0)),
+        Material::new(f32(0.5), f32(0.0), f32(1.0)),
+        ))
+
+    hull_idx := world.add_box_hull(Vec3::new(f32(0.5), f32(0.5), f32(0.5)))
+    bd := BodyDesc::dynamic(Vec3::new(f32(0.0), f32(2.0), f32(0.0)))
+    hb := world.create_body(&bd)
+    _ := world.add_collider(hb, &ColliderDesc::with_material(
+        Shape::convex_hull(hull_idx),
+        Material::new(f32(0.5), f32(0.0), f32(1.0)),
+        ))
+
+    // Compound body with two offset spheres.
+    cb := world.create_body(&BodyDesc::dynamic(Vec3::new(f32(3.0), f32(2.0), f32(0.0))))
+    mut c1 := ColliderDesc::new(Shape::sphere(f32(0.4)))
+    c1.local_pos = Vec3::new(f32(-0.5), f32(0.0), f32(0.0))
+    mut c2 := ColliderDesc::new(Shape::sphere(f32(0.4)))
+    c2.local_pos = Vec3::new(f32(0.5), f32(0.0), f32(0.0))
+    _ := world.add_collider(cb, &c1)
+    _ := world.add_collider(cb, &c2)
+
+    dt := f32(1.0) / f32(60.0)
+    for _ in 0..120 {
+        _ := world.step(dt)
+    }
+    hp := world.get_body_pos(hb)
+    cp := world.get_body_pos(cb)
+    assert(is_finite_vec3(hp) && is_finite_vec3(cp))
+    assert(hp.y > f32(0.42) && hp.y < f32(0.65))
+    assert(cp.y > f32(0.32) && cp.y < f32(0.55))
+}
+
+@test fn world_joints_sleep_wake_and_determinism() {
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = true
+    cfg.sleep_time_threshold = f32(0.3)
+
+    // Pendulum via Distance joint.
+    mut w := PhysicsWorld::with_config(cfg)
+    anchor := w.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(5.0), f32(0.0))))
+    mut bob_d := BodyDesc::dynamic(Vec3::new(f32(2.0), f32(5.0), f32(0.0)))
+    bob_d.linear_damping = f32(0.0)
+    bob_d.allow_sleep = false
+    bob := w.create_body(&bob_d)
+    _ := w.add_collider(bob, &ColliderDesc::new(Shape::sphere(f32(0.25))))
+    _ := w.create_joint(&JointDesc::distance(anchor, bob, Vec3::zero(), Vec3::zero(), f32(-1.0)))
+
+    dt := f32(1.0) / f32(60.0)
+    mut max_err := f32(0.0)
+    for _ in 0..120 {
+        _ := w.step(dt)
+        p := w.get_body_pos(bob)
+        err := (p.sub(Vec3::new(f32(0.0), f32(5.0), f32(0.0))).length() - f32(2.0)).abs()
+        if err > max_err { max_err = err }
+    }
+    assert(max_err < f32(0.02))
+
+    // Sleep & wake transition on a resting box.
+    ground := w.create_body(&BodyDesc::static_body(Vec3::new(f32(10.0), f32(-0.5), f32(0.0))))
+    _ := w.add_collider(ground, &ColliderDesc::new(Shape::box_shape(f32(4.0), f32(0.5), f32(4.0))))
+    sleeper := w.create_body(&BodyDesc::dynamic(Vec3::new(f32(10.0), f32(0.5), f32(0.0))))
+    _ := w.add_collider(sleeper, &ColliderDesc::new(Shape::box_shape(f32(0.5), f32(0.5), f32(0.5))))
+    for _ in 0..90 {
+        _ := w.step(dt)
+    }
+    assert(w.is_body_sleeping(sleeper))
+    w.apply_impulse(sleeper, Vec3::new(f32(0.0), f32(2.0), f32(0.0)))
+    assert(!w.is_body_sleeping(sleeper))
+
+    // Deterministic replay check.
+    mut w1 := PhysicsWorld::new()
+    mut w2 := PhysicsWorld::new()
+    g1 := w1.create_body(&BodyDesc::static_body(Vec3::zero()))
+    _ := w1.add_collider(g1, &ColliderDesc::new(Shape::plane(Vec3::unit_y(), f32(0.0))))
+    g2 := w2.create_body(&BodyDesc::static_body(Vec3::zero()))
+    _ := w2.add_collider(g2, &ColliderDesc::new(Shape::plane(Vec3::unit_y(), f32(0.0))))
+    for k in 0..8 {
+        d := BodyDesc::dynamic(Vec3::new(f32(k) * f32(0.15), f32(1.0) + f32(k) * f32(1.1), f32(0.0)))
+        b1 := w1.create_body(&d)
+        _ := w1.add_collider(b1, &ColliderDesc::new(Shape::box_shape(f32(0.4), f32(0.4), f32(0.4))))
+        b2 := w2.create_body(&d)
+        _ := w2.add_collider(b2, &ColliderDesc::new(Shape::box_shape(f32(0.4), f32(0.4), f32(0.4))))
+    }
+    for _ in 0..60 {
+        _ := w1.step(dt)
+        _ := w2.step(dt)
+    }
+    for k in 1..9 {
+        id := BodyId::new(u32(k), u32(1))
+        assert(w1.get_body_pos(id).x == w2.get_body_pos(id).x)
+        assert(w1.get_body_pos(id).y == w2.get_body_pos(id).y)
+        assert(w1.get_body_pos(id).z == w2.get_body_pos(id).z)
+    }
+}
+
+@test fn world_queries_and_removal_and_filters() {
+    mut world := PhysicsWorld::new()
+    ground := world.create_body(&BodyDesc::static_body(Vec3::zero()))
+    gc := world.add_collider(ground, &ColliderDesc::new(Shape::plane(Vec3::unit_y(), f32(0.0))))
+
+    b1 := world.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(2.0), f32(0.0))))
+    c1 := world.add_collider(b1, &ColliderDesc::new(Shape::sphere(f32(0.5))))
+    b2 := world.create_body(&BodyDesc::static_body(Vec3::new(f32(0.0), f32(5.0), f32(0.0))))
+    _ := world.add_collider(b2, &ColliderDesc::new(Shape::box_shape(f32(0.5), f32(0.5), f32(0.5))))
+    world.optimize_broadphase()
+
+    // Raycast hits b1 first from y = 10 downward? From y = 10 downward, b2 (top 5.5) is first!
+    h := world.raycast(Vec3::new(f32(0.0), f32(10.0), f32(0.0)), Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(20.0))
+    assert(h.hit)
+    assert(h.body_id.eq(b2))
+    assert(approx(h.t, f32(4.5), f32(1.0e-4)))
+
+    // Sphere cast from y = 10 radius 0.25 hits b2 at t = 4.25.
+    sh := world.sphere_cast(Vec3::new(f32(0.0), f32(10.0), f32(0.0)), f32(0.25), Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(20.0))
+    assert(sh.hit)
+    assert(sh.body_id.eq(b2))
+    assert(approx(sh.t, f32(4.25), f32(1.0e-3)))
+
+    // Overlap queries include plane and sphere.
+    mut hits: []ColliderId = []
+    for _ in 0..8 {
+        hits.push(ColliderId::invalid())
+    }
+    na := world.overlap_aabb(&Aabb::from_vec3(Vec3::new(f32(-1.0), f32(-0.5), f32(-1.0)), Vec3::new(f32(1.0), f32(2.6), f32(1.0))), &mut hits)
+    assert(na == usize(2))
+    ns := world.overlap_sphere(Vec3::new(f32(0.0), f32(0.2), f32(0.0)), f32(0.5), &mut hits)
+    assert(ns >= usize(1))
+
+    // Removal cleans up body, collider, and raycast stops hitting it.
+    assert(world.is_collider_alive(c1))
+    assert(world.is_collider_alive(gc))
+    assert(world.remove_body(b2))
+    assert(!world.is_body_alive(b2))
+    h2 := world.raycast(Vec3::new(f32(0.0), f32(10.0), f32(0.0)), Vec3::new(f32(0.0), f32(-1.0), f32(0.0)), f32(20.0))
+    assert(h2.hit)
+    assert(h2.body_id.eq(b1))
+    assert(approx(h2.t, f32(7.5), f32(1.0e-4)))
+
+    // Collision filtering & sensor ignore physics response.
+    mut w := PhysicsWorld::new()
+    s1 := w.create_body(&BodyDesc::dynamic(Vec3::new(f32(0.0), f32(0.0), f32(0.0))))
+    mut cd1 := ColliderDesc::new(Shape::sphere(f32(1.0)))
+    cd1.collision_group = u32(1)
+    cd1.collision_mask = u32(2)
+    _ := w.add_collider(s1, &cd1)
+    s2 := w.create_body(&BodyDesc::dynamic(Vec3::new(f32(0.5), f32(0.0), f32(0.0))))
+    mut cd2 := ColliderDesc::new(Shape::sphere(f32(1.0)))
+    cd2.collision_group = u32(4)
+    cd2.collision_mask = u32(4)
+    _ := w.add_collider(s2, &cd2)
+    st := w.step(f32(1.0) / f32(60.0))
+    assert(st.active_manifolds == u32(0))
+    assert(is_finite_f32(w.get_body_pos(s1).x))
+}

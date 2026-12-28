@@ -1,0 +1,1767 @@
+// Cache-friendly SoA rigid body storage, generational handles, mass/inertia tensors,
+// 4-wide vertical SIMD integration kernels, implicit midpoint gyroscopic step, and sleep/wake.
+capability unsafe
+
+import std.simd.{ F32x4, U8x16, V128 }
+import prick.geom.Aabb
+import prick.mat.Mat3
+import prick.quat.Quat
+import prick.vec.Vec3
+import .types.{
+    BODY_DYNAMIC,
+    BODY_STATIC,
+    BodyDesc,
+    BodyId,
+    INVALID_INDEX,
+    Shape,
+    Transform,
+    body_type_to_u8,
+    is_finite_f32,
+    is_finite_vec3,
+}
+
+const PI_F32: f32 = f32(3.1415926535897932)
+
+// ---- Local pure-Dunder 2.8.0 SIMD helpers (inline U8x16::from_bytes literals) ----
+
+@inline(always)
+@thread_safe
+fn sign_expand_mask(v: F32x4) -> V128 {
+    b := U8x16::from_v128(v.to_v128())
+    msb := b.swizzle(U8x16::from_bytes([
+        u8(3), u8(3), u8(3), u8(3), u8(7), u8(7), u8(7), u8(7),
+        u8(11), u8(11), u8(11), u8(11), u8(15), u8(15), u8(15), u8(15),
+        ]))
+    msb.bit_and(U8x16::splat(u8(0x80))).gt(U8x16::zero()).to_v128()
+}
+
+@inline(always)
+@thread_safe
+fn cmp_gt_f32x4(a: F32x4, b: F32x4) -> V128 {
+    sign_expand_mask(b.sub(a))
+}
+
+// ---- Mass & Inertia Tensor Calculators ----
+
+// Returns (mass, local_inertia_diag) for uniform density > 0.
+// Plane and ConvexHull return (0, 0) here; callers use ConvexHullStore::compute_mass_props for hulls.
+@thread_safe
+pub fn compute_shape_mass_inertia(shape: &Shape, density: f32) -> (f32, Vec3) {
+    if density <= f32(0.0) || !is_finite_f32(density) {
+        return (f32(0.0), Vec3::zero())
+    }
+    match shape.kind {
+        .Sphere => {
+            r := shape.radius
+            if r <= f32(0.0) || !is_finite_f32(r) {
+                return (f32(0.0), Vec3::zero())
+            }
+            r2 := r * r
+            vol := (f32(4.0) / f32(3.0)) * PI_F32 * r2 * r
+            m := density * vol
+            i := f32(0.4) * m * r2
+            (m, Vec3::new(i, i, i))
+        },
+        .Box => {
+            hx := shape.half_extents.x
+            hy := shape.half_extents.y
+            hz := shape.half_extents.z
+            if hx <= f32(0.0) || hy <= f32(0.0) || hz <= f32(0.0) || !is_finite_vec3(shape.half_extents) {
+                return (f32(0.0), Vec3::zero())
+            }
+            vol := f32(8.0) * hx * hy * hz
+            m := density * vol
+            k := m / f32(3.0)
+            hx2 := hx * hx
+            hy2 := hy * hy
+            hz2 := hz * hz
+            (m, Vec3::new(k * (hy2 + hz2), k * (hx2 + hz2), k * (hx2 + hy2)))
+        },
+        .Capsule => {
+            r := shape.radius
+            h := shape.half_height
+            if r <= f32(0.0) || h < f32(0.0) || !is_finite_f32(r) || !is_finite_f32(h) {
+                return (f32(0.0), Vec3::zero())
+            }
+            r2 := r * r
+            h2 := h * h
+            l := f32(2.0) * h
+            m_cyl := density * PI_F32 * r2 * l
+            m_sph := density * ((f32(4.0) / f32(3.0)) * PI_F32 * r2 * r)
+            m := m_cyl + m_sph
+            // Symmetry axis (Y)
+            iyy := m_cyl * f32(0.5) * r2 + m_sph * f32(0.4) * r2
+            // Perpendicular axes (X, Z) with exact hemisphere parallel-axis shift (COM at h + 3r/8)
+            i_cyl_xz := m_cyl * ((l * l) / f32(12.0) + f32(0.25) * r2)
+            i_sph_xz := m_sph * (f32(0.4) * r2 + h2 + f32(0.75) * h * r)
+            ixz := i_cyl_xz + i_sph_xz
+            (m, Vec3::new(ixz, iyy, ixz))
+        },
+        .Plane => (f32(0.0), Vec3::zero()),
+        .ConvexHull => (f32(0.0), Vec3::zero()),
+    }
+}
+
+// Compute R * diag(d) * R^T from unit quaternion q and diagonal vector d (exact symmetric 3x3).
+@inline(always)
+@thread_safe
+// Compute R * diag(dx, dy, dz) * R^T from unit quaternion (qx, qy, qz, qw).
+// Flat scalar with isotropic and axial-symmetry (capsule/cylinder) rank-1 fast paths; 0 tbl/bl.
+@inline(always)
+@thread_safe
+pub fn rotate_diag_inertia_xyzw(
+    qx: f32, qy: f32, qz: f32, qw: f32,
+    dx: f32, dy: f32, dz: f32,
+) -> Mat3 {
+    // Isotropic fast path: R * (k * I) * R^T = k * I for all R in SO(3).
+    if dx == dy && dy == dz {
+        return Mat3::from_cols(
+            Vec3::new(dx, f32(0.0), f32(0.0)),
+            Vec3::new(f32(0.0), dx, f32(0.0)),
+            Vec3::new(f32(0.0), f32(0.0), dx),
+        )
+    }
+    x2 := qx + qx
+    y2 := qy + qy
+    z2 := qz + qz
+
+    // Axial-symmetry fast paths: R * diag(d) * R^T = d_perp * I + (d_axis - d_perp) * a * a^T.
+    if dx == dz {
+        ax := x2.mul_add(qy, -(z2 * qw))
+        ay := f32(1.0) - x2.mul_add(qx, z2 * qz)
+        az := y2.mul_add(qz, x2 * qw)
+        diff := dy - dx
+        s0 := diff * ax
+        s1 := diff * ay
+        s2 := diff * az
+        w10 := s0 * ay
+        w20 := s0 * az
+        w21 := s1 * az
+        return Mat3::from_cols(
+            Vec3::new(s0.mul_add(ax, dx), w10, w20),
+            Vec3::new(w10, s1.mul_add(ay, dx), w21),
+            Vec3::new(w20, w21, s2.mul_add(az, dx)),
+        )
+    }
+    if dx == dy {
+        ax := x2.mul_add(qz, y2 * qw)
+        ay := y2.mul_add(qz, -(x2 * qw))
+        az := f32(1.0) - x2.mul_add(qx, y2 * qy)
+        diff := dz - dx
+        s0 := diff * ax
+        s1 := diff * ay
+        s2 := diff * az
+        w10 := s0 * ay
+        w20 := s0 * az
+        w21 := s1 * az
+        return Mat3::from_cols(
+            Vec3::new(s0.mul_add(ax, dx), w10, w20),
+            Vec3::new(w10, s1.mul_add(ay, dx), w21),
+            Vec3::new(w20, w21, s2.mul_add(az, dx)),
+        )
+    }
+    if dy == dz {
+        ax := f32(1.0) - y2.mul_add(qy, z2 * qz)
+        ay := x2.mul_add(qy, z2 * qw)
+        az := x2.mul_add(qz, -(y2 * qw))
+        diff := dx - dy
+        s0 := diff * ax
+        s1 := diff * ay
+        s2 := diff * az
+        w10 := s0 * ay
+        w20 := s0 * az
+        w21 := s1 * az
+        return Mat3::from_cols(
+            Vec3::new(s0.mul_add(ax, dy), w10, w20),
+            Vec3::new(w10, s1.mul_add(ay, dy), w21),
+            Vec3::new(w20, w21, s2.mul_add(az, dy)),
+        )
+    }
+
+    // General triaxial symmetric 3x3 (computes only 6 unique entries).
+    xx := qx * x2
+    yy := qy * y2
+    zz := qz * z2
+    xy := qx * y2
+    xz := qx * z2
+    yz := qy * z2
+    wx := qw * x2
+    wy := qw * y2
+    wz := qw * z2
+
+    c0x := f32(1.0) - (yy + zz)
+    c0y := xy + wz
+    c0z := xz - wy
+    c1x := xy - wz
+    c1y := f32(1.0) - (xx + zz)
+    c1z := yz + wx
+    c2x := xz + wy
+    c2y := yz - wx
+    c2z := f32(1.0) - (xx + yy)
+
+    s0x := c0x * dx
+    s0y := c0y * dx
+    s0z := c0z * dx
+    s1x := c1x * dy
+    s1y := c1y * dy
+    s1z := c1z * dy
+    s2x := c2x * dz
+    s2y := c2y * dz
+    s2z := c2z * dz
+
+    w00 := s2x.mul_add(c2x, s1x.mul_add(c1x, s0x * c0x))
+    w10 := s2y.mul_add(c2x, s1y.mul_add(c1x, s0y * c0x))
+    w20 := s2z.mul_add(c2x, s1z.mul_add(c1x, s0z * c0x))
+    w11 := s2y.mul_add(c2y, s1y.mul_add(c1y, s0y * c0y))
+    w21 := s2z.mul_add(c2y, s1z.mul_add(c1y, s0z * c0y))
+    w22 := s2z.mul_add(c2z, s1z.mul_add(c1z, s0z * c0z))
+    Mat3::from_cols(
+        Vec3::new(w00, w10, w20),
+        Vec3::new(w10, w11, w21),
+        Vec3::new(w20, w21, w22),
+    )
+}
+
+@inline(always)
+@thread_safe
+pub fn rotate_diag_inertia(q: Quat, d: Vec3) -> Mat3 {
+    rotate_diag_inertia_xyzw(q.x(), q.y(), q.z(), q.w(), d.x, d.y, d.z)
+}
+
+// Rotate a body-local inertia tensor and shift it by offset r using the parallel-axis theorem:
+// I_shifted = R * diag(local_i_diag) * R^T + mass * ((r.r) * I_3 - r * r^T).
+@thread_safe
+pub fn parallel_axis_inertia(local_i_diag: Vec3, mass: f32, r: Vec3, local_rot: Quat) -> Mat3 {
+    rot_i := rotate_diag_inertia(local_rot.normalize_or_identity(), local_i_diag)
+    if mass <= f32(0.0) || r.length_sq() == f32(0.0) {
+        return rot_i
+    }
+    r2 := r.length_sq()
+    c0 := Vec3::new(
+        rot_i.c0.x + mass * (r2 - r.x * r.x),
+        rot_i.c0.y - mass * (r.y * r.x),
+        rot_i.c0.z - mass * (r.z * r.x),
+    )
+    c1 := Vec3::new(
+        rot_i.c1.x - mass * (r.x * r.y),
+        rot_i.c1.y + mass * (r2 - r.y * r.y),
+        rot_i.c1.z - mass * (r.z * r.y),
+    )
+    c2 := Vec3::new(
+        rot_i.c2.x - mass * (r.x * r.z),
+        rot_i.c2.y - mass * (r.y * r.z),
+        rot_i.c2.z + mass * (r2 - r.z * r.z),
+    )
+    Mat3::from_cols(c0, c1, c2)
+}
+
+// Accumulate a part (mass, local_pos, local_rot, part_i_diag) into an existing compound body's
+// (total_mass, total_com, total_inertia_about_com).
+@thread_safe
+pub fn combine_mass_inertia(
+    total_mass: f32,
+    total_com: Vec3,
+    total_inertia: &Mat3,
+    part_mass: f32,
+    part_pos: Vec3,
+    part_rot: Quat,
+    part_i_diag: Vec3,
+) -> (f32, Vec3, Mat3) {
+    if part_mass <= f32(0.0) || !is_finite_f32(part_mass) {
+        return (total_mass, total_com, * total_inertia)
+    }
+    new_mass := total_mass + part_mass
+    new_com := total_com.scale(total_mass).add(part_pos.scale(part_mass)).scale(f32(1.0) / new_mass)
+
+    // Shift existing tensor from total_com -> new_com
+    d_old := total_com.sub(new_com)
+    d_old2 := d_old.length_sq()
+    o0 := Vec3::new(
+        total_inertia.c0.x + total_mass * (d_old2 - d_old.x * d_old.x),
+        total_inertia.c0.y - total_mass * (d_old.y * d_old.x),
+        total_inertia.c0.z - total_mass * (d_old.z * d_old.x),
+    )
+    o1 := Vec3::new(
+        total_inertia.c1.x - total_mass * (d_old.x * d_old.y),
+        total_inertia.c1.y + total_mass * (d_old2 - d_old.y * d_old.y),
+        total_inertia.c1.z - total_mass * (d_old.z * d_old.y),
+    )
+    o2 := Vec3::new(
+        total_inertia.c2.x - total_mass * (d_old.x * d_old.z),
+        total_inertia.c2.y - total_mass * (d_old.y * d_old.z),
+        total_inertia.c2.z + total_mass * (d_old2 - d_old.z * d_old.z),
+    )
+
+    // Add shifted part tensor from part_pos -> new_com
+    p_shift := parallel_axis_inertia(part_i_diag, part_mass, part_pos.sub(new_com), part_rot)
+    combined := Mat3::from_cols(o0.add(p_shift.c0), o1.add(p_shift.c1), o2.add(p_shift.c2))
+    (new_mass, new_com, combined)
+}
+
+// ---- Exact scalar helpers for quaternion integration, gyroscopic step, and clamping ----
+
+@inline(always)
+@thread_safe
+fn clamp_speed_vec3(v: Vec3, max_speed: f32) -> Vec3 {
+    if max_speed <= f32(0.0) { return v }
+    lsq := v.length_sq()
+    msq := max_speed * max_speed
+    if lsq > msq && is_finite_f32(lsq) {
+        return v.scale(max_speed / lsq.sqrt())
+    }
+    v
+}
+
+@inline(always)
+@thread_safe
+fn integrate_quat_scalar(q: Quat, omega: Vec3, half_dt: f32) -> Quat {
+    qx := q.x()
+    qy := q.y()
+    qz := q.z()
+    qw := q.w()
+    wx := omega.x
+    wy := omega.y
+    wz := omega.z
+
+    // dq = 0.5 * dt * (omega, 0) * q  (world-space angular velocity)
+    dqx := wx.mul_add(qw, wy.mul_add(qz, -(wz * qy)))
+    dqy := wy.mul_add(qw, wz.mul_add(qx, -(wx * qz)))
+    dqz := wz.mul_add(qw, wx.mul_add(qy, -(wy * qx)))
+    dqw := -(wx.mul_add(qx, wy.mul_add(qy, wz * qz)))
+
+    nx := half_dt.mul_add(dqx, qx)
+    ny := half_dt.mul_add(dqy, qy)
+    nz := half_dt.mul_add(dqz, qz)
+    nw := half_dt.mul_add(dqw, qw)
+
+    l2 := nx * nx + ny * ny + nz * nz + nw * nw
+    if l2 <= f32(1.0e-24) || !is_finite_f32(l2) {
+        return Quat::identity()
+    }
+    inv := f32(1.0) / l2.sqrt()
+    Quat::new(nx * inv, ny * inv, nz * inv, nw * inv)
+}
+
+// Flat-scalar Rodrigues rotation by unit quaternion (qx, qy, qz, qw); zero SIMD/bl overhead.
+@inline(always)
+@thread_safe
+fn quat_rot_scalar(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+    tx := f32(2.0) * qy.mul_add(vz, -(qz * vy))
+    ty := f32(2.0) * qz.mul_add(vx, -(qx * vz))
+    tz := f32(2.0) * qx.mul_add(vy, -(qy * vx))
+    rx := qw.mul_add(tx, qy.mul_add(tz, -(qz * ty)) + vx)
+    ry := qw.mul_add(ty, qz.mul_add(tx, -(qx * tz)) + vy)
+    rz := qw.mul_add(tz, qx.mul_add(ty, -(qy * tx)) + vz)
+    (rx, ry, rz)
+}
+
+// Implicit midpoint gyroscopic step using flat scalars:
+// - Isotropic (Ix == Iy == Iz): no-op.
+// - Axially symmetric (capsules/cylinders/square prisms): exact closed-form world-space Cayley
+//   rotation (1 fdiv, 0 loops, 0 qrot; mathematically identical to implicit midpoint Newton!).
+// - General triaxial: 2-iteration implicit midpoint Newton with flat-scalar Rodrigues rotations.
+@inline(always)
+@thread_safe
+fn solve_gyroscopic_xyzw(
+    qx: f32, qy: f32, qz: f32, qw: f32,
+    wx_in: f32, wy_in: f32, wz_in: f32,
+    inv_x: f32, inv_y: f32, inv_z: f32,
+    dt: f32,
+) -> Vec3 {
+    omega_world := Vec3::new(wx_in, wy_in, wz_in)
+    if inv_x <= f32(0.0) || inv_y <= f32(0.0) || inv_z <= f32(0.0) {
+        return omega_world
+    }
+    if inv_x == inv_y && inv_y == inv_z {
+        return omega_world
+    }
+    if wz_in.mul_add(wz_in, wy_in.mul_add(wy_in, wx_in * wx_in)) <= f32(1.0e-18) {
+        return omega_world
+    }
+
+    // Exact closed-form Cayley rotation for axially symmetric bodies (single fdiv, no frame xform).
+    if inv_x == inv_z || inv_x == inv_y || inv_y == inv_z {
+        x2 := qx + qx
+        y2 := qy + qy
+        z2 := qz + qz
+        mut ax := f32(0.0)
+        mut ay := f32(0.0)
+        mut az := f32(0.0)
+        mut inv_p := inv_x
+        mut inv_a := inv_y
+        if inv_x == inv_z {
+            // Capsule/cylinder along local Y axis (c1).
+            ax = x2.mul_add(qy, -(z2 * qw))
+            ay = f32(1.0) - x2.mul_add(qx, z2 * qz)
+            az = y2.mul_add(qz, x2 * qw)
+            inv_p = inv_x
+            inv_a = inv_y
+        } else if inv_x == inv_y {
+            // Along local Z axis (c2).
+            ax = x2.mul_add(qz, y2 * qw)
+            ay = y2.mul_add(qz, -(x2 * qw))
+            az = f32(1.0) - x2.mul_add(qx, y2 * qy)
+            inv_p = inv_x
+            inv_a = inv_z
+        } else {
+            // Along local X axis (c0).
+            ax = f32(1.0) - y2.mul_add(qy, z2 * qz)
+            ay = x2.mul_add(qy, z2 * qw)
+            az = x2.mul_add(qz, -(y2 * qw))
+            inv_p = inv_y
+            inv_a = inv_x
+        }
+        wa := az.mul_add(wz_in, ay.mul_add(wy_in, ax * wx_in))
+        k := f32(0.5) * dt * (inv_p - inv_a) * wa
+        denom := inv_a.mul_add(inv_a, k * k)
+        if denom <= f32(1.0e-30) || !is_finite_f32(denom) {
+            return omega_world
+        }
+        s := (f32(2.0) * k) / denom
+        cpx := ay.mul_add(wz_in, -(az * wy_in))
+        cpy := az.mul_add(wx_in, -(ax * wz_in))
+        cpz := ax.mul_add(wy_in, -(ay * wx_in))
+        px := wx_in - wa * ax
+        py := wy_in - wa * ay
+        pz := wz_in - wa * az
+        rw := Vec3::new(
+            s.mul_add(inv_a.mul_add(cpx, -(k * px)), wx_in),
+            s.mul_add(inv_a.mul_add(cpy, -(k * py)), wy_in),
+            s.mul_add(inv_a.mul_add(cpz, -(k * pz)), wz_in),
+        )
+        return if is_finite_vec3(rw) { rw } else { omega_world }
+    }
+
+    // General triaxial body: 2-iteration implicit midpoint Newton in local frame.
+    ix := f32(1.0) / inv_x
+    iy := f32(1.0) / inv_y
+    iz := f32(1.0) / inv_z
+    dyz := iz - iy
+    dzx := ix - iz
+    dxy := iy - ix
+    h := f32(0.5) * dt
+
+    (w0x, w0y, w0z) := quat_rot_scalar(-qx, -qy, -qz, qw, wx_in, wy_in, wz_in)
+    mut wx := w0x
+    mut wy := w0y
+    mut wz := w0z
+
+    for _ in 0..2 {
+        wmx := f32(0.5) * (wx + w0x)
+        wmy := f32(0.5) * (wy + w0y)
+        wmz := f32(0.5) * (wz + w0z)
+
+        fx := ix * (wx - w0x) + dt * dyz * wmy * wmz
+        fy := iy * (wy - w0y) + dt * dzx * wmz * wmx
+        fz := iz * (wz - w0z) + dt * dxy * wmx * wmy
+
+        j01 := h * dyz * wmz
+        j02 := h * dyz * wmy
+        j10 := h * dzx * wmz
+        j12 := h * dzx * wmx
+        j20 := h * dxy * wmy
+        j21 := h * dxy * wmx
+
+        c00 := iy * iz - j12 * j21
+        c01 := j12 * j20 - j10 * iz
+        c02 := j10 * j21 - iy * j20
+        det := ix * c00 + j01 * c01 + j02 * c02
+        if det.abs() <= f32(1.0e-24) || !is_finite_f32(det) {
+            return omega_world
+        }
+        inv_det := f32(1.0) / det
+
+        c10 := j02 * j21 - j01 * iz
+        c11 := ix * iz - j02 * j20
+        c12 := j01 * j20 - ix * j21
+        c20 := j01 * j12 - j02 * iy
+        c21 := j02 * j10 - ix * j12
+        c22 := ix * iy - j01 * j10
+
+        wx = wx - (c00 * fx + c10 * fy + c20 * fz) * inv_det
+        wy = wy - (c01 * fx + c11 * fy + c21 * fz) * inv_det
+        wz = wz - (c02 * fx + c12 * fy + c22 * fz) * inv_det
+    }
+
+    if !is_finite_f32(wx) || !is_finite_f32(wy) || !is_finite_f32(wz) {
+        return omega_world
+    }
+    (rx, ry, rz) := quat_rot_scalar(qx, qy, qz, qw, wx, wy, wz)
+    Vec3::new(rx, ry, rz)
+}
+
+// Direct-write R * diag(ix, iy, iz) * R^T to 9 floats at `out` from unit quat at `p_rot`.
+// 5 register args, 0 stack args, 0 sret, 0 tbl/bl; rank-1 fast path for capsules/cylinders.
+@thread_safe
+unsafe fn write_inertia_world_ptr(
+    out: *mut f32,
+    p_rot: *const f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+) {
+    qx := p_rot.read()
+    qy := p_rot.add(usize(1)).read()
+    qz := p_rot.add(usize(2)).read()
+    qw := p_rot.add(usize(3)).read()
+    x2 := qx + qx
+    y2 := qy + qy
+    z2 := qz + qz
+
+    if dx == dz {
+        ax := x2.mul_add(qy, -(z2 * qw))
+        ay := f32(1.0) - x2.mul_add(qx, z2 * qz)
+        az := y2.mul_add(qz, x2 * qw)
+        diff := dy - dx
+        s0 := diff * ax
+        s1 := diff * ay
+        s2 := diff * az
+        w10 := s0 * ay
+        w20 := s0 * az
+        w21 := s1 * az
+        out.write(s0.mul_add(ax, dx))
+        out.add(usize(1)).write(w10)
+        out.add(usize(2)).write(w20)
+        out.add(usize(3)).write(w10)
+        out.add(usize(4)).write(s1.mul_add(ay, dx))
+        out.add(usize(5)).write(w21)
+        out.add(usize(6)).write(w20)
+        out.add(usize(7)).write(w21)
+        out.add(usize(8)).write(s2.mul_add(az, dx))
+        return
+    }
+    if dx == dy {
+        ax := x2.mul_add(qz, y2 * qw)
+        ay := y2.mul_add(qz, -(x2 * qw))
+        az := f32(1.0) - x2.mul_add(qx, y2 * qy)
+        diff := dz - dx
+        s0 := diff * ax
+        s1 := diff * ay
+        s2 := diff * az
+        w10 := s0 * ay
+        w20 := s0 * az
+        w21 := s1 * az
+        out.write(s0.mul_add(ax, dx))
+        out.add(usize(1)).write(w10)
+        out.add(usize(2)).write(w20)
+        out.add(usize(3)).write(w10)
+        out.add(usize(4)).write(s1.mul_add(ay, dx))
+        out.add(usize(5)).write(w21)
+        out.add(usize(6)).write(w20)
+        out.add(usize(7)).write(w21)
+        out.add(usize(8)).write(s2.mul_add(az, dx))
+        return
+    }
+    if dy == dz {
+        ax := f32(1.0) - y2.mul_add(qy, z2 * qz)
+        ay := x2.mul_add(qy, z2 * qw)
+        az := x2.mul_add(qz, -(y2 * qw))
+        diff := dx - dy
+        s0 := diff * ax
+        s1 := diff * ay
+        s2 := diff * az
+        w10 := s0 * ay
+        w20 := s0 * az
+        w21 := s1 * az
+        out.write(s0.mul_add(ax, dy))
+        out.add(usize(1)).write(w10)
+        out.add(usize(2)).write(w20)
+        out.add(usize(3)).write(w10)
+        out.add(usize(4)).write(s1.mul_add(ay, dy))
+        out.add(usize(5)).write(w21)
+        out.add(usize(6)).write(w20)
+        out.add(usize(7)).write(w21)
+        out.add(usize(8)).write(s2.mul_add(az, dy))
+        return
+    }
+
+    xx := qx * x2
+    yy := qy * y2
+    zz := qz * z2
+    xy := qx * y2
+    xz := qx * z2
+    yz := qy * z2
+    wx := qw * x2
+    wy := qw * y2
+    wz := qw * z2
+
+    c0x := f32(1.0) - (yy + zz)
+    c0y := xy + wz
+    c0z := xz - wy
+    c1x := xy - wz
+    c1y := f32(1.0) - (xx + zz)
+    c1z := yz + wx
+    c2x := xz + wy
+    c2y := yz - wx
+    c2z := f32(1.0) - (xx + yy)
+
+    s0x := c0x * dx
+    s0y := c0y * dx
+    s0z := c0z * dx
+    s1x := c1x * dy
+    s1y := c1y * dy
+    s1z := c1z * dy
+    s2x := c2x * dz
+    s2y := c2y * dz
+    s2z := c2z * dz
+
+    w00 := s2x.mul_add(c2x, s1x.mul_add(c1x, s0x * c0x))
+    w10 := s2y.mul_add(c2x, s1y.mul_add(c1x, s0y * c0x))
+    w20 := s2z.mul_add(c2x, s1z.mul_add(c1x, s0z * c0x))
+    w11 := s2y.mul_add(c2y, s1y.mul_add(c1y, s0y * c0y))
+    w21 := s2z.mul_add(c2y, s1z.mul_add(c1y, s0z * c0y))
+    w22 := s2z.mul_add(c2z, s1z.mul_add(c1z, s0z * c0z))
+    out.write(w00)
+    out.add(usize(1)).write(w10)
+    out.add(usize(2)).write(w20)
+    out.add(usize(3)).write(w10)
+    out.add(usize(4)).write(w11)
+    out.add(usize(5)).write(w21)
+    out.add(usize(6)).write(w20)
+    out.add(usize(7)).write(w21)
+    out.add(usize(8)).write(w22)
+}
+
+@inline(always)
+@thread_safe
+fn solve_gyro_triaxial_ptr(
+    p_rot: *const f32,
+    p_av: *mut f32,
+    inv_x: f32,
+    inv_y: f32,
+    inv_z: f32,
+    dt: f32,
+) {
+    unsafe {
+        qx := p_rot.read()
+        qy := p_rot.add(usize(1)).read()
+        qz := p_rot.add(usize(2)).read()
+        qw := p_rot.add(usize(3)).read()
+        wx_in := p_av.read()
+        wy_in := p_av.add(usize(1)).read()
+        wz_in := p_av.add(usize(2)).read()
+        res := solve_gyroscopic_xyzw(qx, qy, qz, qw, wx_in, wy_in, wz_in, inv_x, inv_y, inv_z, dt)
+        p_av.write(res.x)
+        p_av.add(usize(1)).write(res.y)
+        p_av.add(usize(2)).write(res.z)
+    }
+}
+
+// Fast register-only gyroscopic step (6 register args, 0 stack args, 0 sret).
+// Axially symmetric bodies (capsules/cylinders) execute exact world-space Cayley inline.
+@thread_safe
+unsafe fn solve_gyro_one_ptr(
+    p_rot: *const f32,
+    p_av: *mut f32,
+    inv_x: f32,
+    inv_y: f32,
+    inv_z: f32,
+    dt: f32,
+) {
+    if inv_x <= f32(0.0) || inv_y <= f32(0.0) || inv_z <= f32(0.0) { return }
+    wx := p_av.read()
+    wy := p_av.add(usize(1)).read()
+    wz := p_av.add(usize(2)).read()
+    if wz.mul_add(wz, wy.mul_add(wy, wx * wx)) <= f32(1.0e-18) { return }
+
+    if inv_x == inv_z || inv_x == inv_y || inv_y == inv_z {
+        qx := p_rot.read()
+        qy := p_rot.add(usize(1)).read()
+        qz := p_rot.add(usize(2)).read()
+        qw := p_rot.add(usize(3)).read()
+        x2 := qx + qx
+        y2 := qy + qy
+        z2 := qz + qz
+        mut ax := f32(0.0)
+        mut ay := f32(0.0)
+        mut az := f32(0.0)
+        mut inv_p := inv_x
+        mut inv_a := inv_y
+        if inv_x == inv_z {
+            ax = x2.mul_add(qy, -(z2 * qw))
+            ay = f32(1.0) - x2.mul_add(qx, z2 * qz)
+            az = y2.mul_add(qz, x2 * qw)
+        } else if inv_x == inv_y {
+            ax = x2.mul_add(qz, y2 * qw)
+            ay = y2.mul_add(qz, -(x2 * qw))
+            az = f32(1.0) - x2.mul_add(qx, y2 * qy)
+            inv_a = inv_z
+        } else {
+            ax = f32(1.0) - y2.mul_add(qy, z2 * qz)
+            ay = x2.mul_add(qy, z2 * qw)
+            az = x2.mul_add(qz, -(y2 * qw))
+            inv_p = inv_y
+            inv_a = inv_x
+        }
+        wa := az.mul_add(wz, ay.mul_add(wy, ax * wx))
+        k := f32(0.5) * dt * (inv_p - inv_a) * wa
+        denom := inv_a.mul_add(inv_a, k * k)
+        if denom <= f32(1.0e-30) || !is_finite_f32(denom) { return }
+        s := (f32(2.0) * k) / denom
+        cpx := ay.mul_add(wz, -(az * wy))
+        cpy := az.mul_add(wx, -(ax * wz))
+        cpz := ax.mul_add(wy, -(ay * wx))
+        px := wx - wa * ax
+        py := wy - wa * ay
+        pz := wz - wa * az
+        nwx := s.mul_add(inv_a.mul_add(cpx, -(k * px)), wx)
+        nwy := s.mul_add(inv_a.mul_add(cpy, -(k * py)), wy)
+        nwz := s.mul_add(inv_a.mul_add(cpz, -(k * pz)), wz)
+        if is_finite_f32(nwx) && is_finite_f32(nwy) && is_finite_f32(nwz) {
+            p_av.write(nwx)
+            p_av.add(usize(1)).write(nwy)
+            p_av.add(usize(2)).write(nwz)
+        }
+        return
+    }
+    solve_gyro_triaxial_ptr(p_rot, p_av, inv_x, inv_y, inv_z, dt)
+}
+
+@inline(always)
+@thread_safe
+fn solve_gyroscopic_local(q: Quat, omega_world: Vec3, inv_i_local: Vec3, dt: f32) -> Vec3 {
+    solve_gyroscopic_xyzw(
+        q.x(), q.y(), q.z(), q.w(),
+        omega_world.x, omega_world.y, omega_world.z,
+        inv_i_local.x, inv_i_local.y, inv_i_local.z,
+        dt,
+    )
+}
+
+@inline(always)
+@thread_safe
+fn sanitize_vec3(v: Vec3) -> Vec3 {
+    if is_finite_vec3(v) { v } else { Vec3::zero() }
+}
+
+@inline(always)
+@thread_safe
+fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    if is_finite_f32(x) { x } else { fallback }
+}
+
+// ---- Flat SoA Rigid Body Store ----
+
+pub struct BodyStore {
+    pos: []Vec3,
+    rot: []Quat,
+    lin_vel: []Vec3,
+    ang_vel: []Vec3,
+    force: []Vec3,
+    torque: []Vec3,
+    inv_mass: []f32,
+    inv_inertia_local: []Vec3,
+    inv_inertia_world: []Mat3,
+    lin_damping: []f32,
+    ang_damping: []f32,
+    gravity_scale: []f32,
+    body_type: []u8,
+    sleep_timer: []f32,
+    sleeping: []u8,
+    allow_sleep: []u8,
+    gen: []u32,
+    alive: []u8,
+    collider_head: []u32,
+    collider_count: []u32,
+    free_list: []u32,
+    count: u32,
+}
+
+impl BodyStore {
+    pub fn new() -> Self {
+        Self {
+            pos: [],
+            rot: [],
+            lin_vel: [],
+            ang_vel: [],
+            force: [],
+            torque: [],
+            inv_mass: [],
+            inv_inertia_local: [],
+            inv_inertia_world: [],
+            lin_damping: [],
+            ang_damping: [],
+            gravity_scale: [],
+            body_type: [],
+            sleep_timer: [],
+            sleeping: [],
+            allow_sleep: [],
+            gen: [],
+            alive: [],
+            collider_head: [],
+            collider_count: [],
+            free_list: [],
+            count: u32(0),
+        }
+    }
+
+    // Kept for contract parity; Dunder dynamic arrays grow amortized O(1).
+    pub fn with_capacity(_cap: usize) -> Self {
+        Self::new()
+    }
+
+    @inline(always)
+    pub fn len(&self) -> usize {
+        usize(self.pos.len)
+    }
+
+    @inline(always)
+    pub fn alive_count(&self) -> u32 {
+        self.count
+    }
+
+    @inline(always)
+    pub fn is_alive(&self, id: BodyId) -> bool {
+        if !id.is_valid() { return false }
+        idx := usize(id.index)
+        if idx >= usize(self.alive.len) { return false }
+        self.alive[id.index] != u8(0) && self.gen[id.index] == id.gen
+    }
+
+    @inline(always)
+    pub fn slot(&self, id: BodyId) -> usize {
+        if !self.is_alive(id) { return usize(INVALID_INDEX) }
+        usize(id.index)
+    }
+
+    pub fn create(&mut self, desc: &BodyDesc) -> BodyId {
+        bt := body_type_to_u8(desc.body_type)
+        p := sanitize_vec3(desc.position)
+        q := desc.rotation.normalize_or_identity()
+        is_dyn := bt == BODY_DYNAMIC
+        is_static := bt == BODY_STATIC
+
+        lv := if is_static { Vec3::zero() } else { sanitize_vec3(desc.linear_velocity) }
+        av := if is_static { Vec3::zero() } else { sanitize_vec3(desc.angular_velocity) }
+        ld := if is_dyn { sanitize_f32(desc.linear_damping, f32(0.0)).max(f32(0.0)) } else { f32(0.0) }
+        ad := if is_dyn { sanitize_f32(desc.angular_damping, f32(0.0)).max(f32(0.0)) } else { f32(0.0) }
+        gs := if is_dyn { sanitize_f32(desc.gravity_scale, f32(1.0)) } else { f32(0.0) }
+
+        mut im := f32(0.0)
+        mut iil := Vec3::zero()
+        if is_dyn {
+            mo := desc.mass_override
+            if mo > f32(0.0) && is_finite_f32(mo) {
+                im = f32(1.0) / mo
+                iil = Vec3::splat(im)
+            } else {
+                // Default unit mass/inertia until set_mass_inertia is called.
+                im = f32(1.0)
+                iil = Vec3::one()
+            }
+        }
+        iiw := if is_dyn { rotate_diag_inertia(q, iil) } else { Mat3::zero() }
+        asleep := if is_dyn && desc.start_sleeping { u8(1) } else { u8(0) }
+        allow_s := if is_dyn && desc.allow_sleep { u8(1) } else { u8(0) }
+        final_lv := if asleep != u8(0) { Vec3::zero() } else { lv }
+        final_av := if asleep != u8(0) { Vec3::zero() } else { av }
+
+        if self.free_list.len > 0 {
+            last := self.free_list.len - 1
+            idx := self.free_list[last]
+            _ := self.free_list.pop()
+            self.pos[idx] = p
+            self.rot[idx] = q
+            self.lin_vel[idx] = final_lv
+            self.ang_vel[idx] = final_av
+            self.force[idx] = Vec3::zero()
+            self.torque[idx] = Vec3::zero()
+            self.inv_mass[idx] = im
+            self.inv_inertia_local[idx] = iil
+            self.inv_inertia_world[idx] = iiw
+            self.lin_damping[idx] = ld
+            self.ang_damping[idx] = ad
+            self.gravity_scale[idx] = gs
+            self.body_type[idx] = bt
+            self.sleep_timer[idx] = f32(0.0)
+            self.sleeping[idx] = asleep
+            self.allow_sleep[idx] = allow_s
+            self.alive[idx] = u8(1)
+            self.collider_head[idx] = INVALID_INDEX
+            self.collider_count[idx] = u32(0)
+            self.count = self.count + u32(1)
+            return BodyId::new(idx, self.gen[idx])
+        }
+
+        idx := u32(self.pos.len)
+        g := u32(1)
+        self.pos.push(p)
+        self.rot.push(q)
+        self.lin_vel.push(final_lv)
+        self.ang_vel.push(final_av)
+        self.force.push(Vec3::zero())
+        self.torque.push(Vec3::zero())
+        self.inv_mass.push(im)
+        self.inv_inertia_local.push(iil)
+        self.inv_inertia_world.push(iiw)
+        self.lin_damping.push(ld)
+        self.ang_damping.push(ad)
+        self.gravity_scale.push(gs)
+        self.body_type.push(bt)
+        self.sleep_timer.push(f32(0.0))
+        self.sleeping.push(asleep)
+        self.allow_sleep.push(allow_s)
+        self.gen.push(g)
+        self.alive.push(u8(1))
+        self.collider_head.push(INVALID_INDEX)
+        self.collider_count.push(u32(0))
+        self.count = self.count + u32(1)
+        BodyId::new(idx, g)
+    }
+
+    pub fn remove(&mut self, id: BodyId) -> bool {
+        if !self.is_alive(id) { return false }
+        idx := id.index
+        self.alive[idx] = u8(0)
+        self.sleeping[idx] = u8(0)
+        self.sleep_timer[idx] = f32(0.0)
+        self.lin_vel[idx] = Vec3::zero()
+        self.ang_vel[idx] = Vec3::zero()
+        self.force[idx] = Vec3::zero()
+        self.torque[idx] = Vec3::zero()
+        self.inv_mass[idx] = f32(0.0)
+        self.inv_inertia_local[idx] = Vec3::zero()
+        self.inv_inertia_world[idx] = Mat3::zero()
+        self.collider_head[idx] = INVALID_INDEX
+        self.collider_count[idx] = u32(0)
+        next_gen := self.gen[idx].wrapping_add(u32(1))
+        self.gen[idx] = if next_gen == u32(0) { u32(1) } else { next_gen }
+        self.free_list.push(idx)
+        self.count = self.count - u32(1)
+        true
+    }
+
+    pub fn set_mass_inertia(&mut self, id: BodyId, mass: f32, local_inertia_diag: Vec3) {
+        if !self.is_alive(id) { return }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC {
+            self.inv_mass[idx] = f32(0.0)
+            self.inv_inertia_local[idx] = Vec3::zero()
+            self.inv_inertia_world[idx] = Mat3::zero()
+            return
+        }
+        im := if mass > f32(0.0) && is_finite_f32(mass) { f32(1.0) / mass } else { f32(0.0) }
+        ix := if local_inertia_diag.x > f32(0.0) && is_finite_f32(local_inertia_diag.x) {
+            f32(1.0) / local_inertia_diag.x
+        } else {
+            f32(0.0)
+        }
+        iy := if local_inertia_diag.y > f32(0.0) && is_finite_f32(local_inertia_diag.y) {
+            f32(1.0) / local_inertia_diag.y
+        } else {
+            f32(0.0)
+        }
+        iz := if local_inertia_diag.z > f32(0.0) && is_finite_f32(local_inertia_diag.z) {
+            f32(1.0) / local_inertia_diag.z
+        } else {
+            f32(0.0)
+        }
+        iil := Vec3::new(ix, iy, iz)
+        self.inv_mass[idx] = im
+        self.inv_inertia_local[idx] = iil
+        self.inv_inertia_world[idx] = rotate_diag_inertia(self.rot[idx], iil)
+    }
+
+    // ---- Wake / Sleep helpers ----
+
+    @inline(always)
+    pub fn wake_slot(&mut self, idx: usize) {
+        if idx >= usize(self.alive.len) { return }
+        i := i32(idx)
+        if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { return }
+        self.sleeping[i] = u8(0)
+        self.sleep_timer[i] = f32(0.0)
+    }
+
+    @inline(always)
+    pub fn sleep_slot(&mut self, idx: usize) {
+        if idx >= usize(self.alive.len) { return }
+        i := i32(idx)
+        if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { return }
+        if self.allow_sleep[i] == u8(0) { return }
+        self.sleeping[i] = u8(1)
+        self.lin_vel[i] = Vec3::zero()
+        self.ang_vel[i] = Vec3::zero()
+        self.force[i] = Vec3::zero()
+        self.torque[i] = Vec3::zero()
+    }
+
+    pub fn wake_body(&mut self, id: BodyId) {
+        if !self.is_alive(id) { return }
+        self.wake_slot(usize(id.index))
+    }
+
+    pub fn sleep_body(&mut self, id: BodyId) {
+        if !self.is_alive(id) { return }
+        self.sleep_slot(usize(id.index))
+    }
+
+    pub fn update_sleep_body(
+        &mut self,
+        idx: usize,
+        lin_thresh: f32,
+        ang_thresh: f32,
+        sleep_time: f32,
+        dt: f32,
+    ) -> bool {
+        if idx >= usize(self.alive.len) { return false }
+        i := i32(idx)
+        if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { return false }
+        if self.allow_sleep[i] == u8(0) {
+            self.sleep_timer[i] = f32(0.0)
+            return false
+        }
+        if self.sleeping[i] != u8(0) { return true }
+
+        lt2 := lin_thresh * lin_thresh
+        at2 := ang_thresh * ang_thresh
+        if self.lin_vel[i].length_sq() <= lt2 && self.ang_vel[i].length_sq() <= at2 {
+            t := self.sleep_timer[i] + dt
+            self.sleep_timer[i] = t
+            if t >= sleep_time {
+                self.sleep_slot(idx)
+                return true
+            }
+            return false
+        }
+        self.sleep_timer[i] = f32(0.0)
+        false
+    }
+
+    // Island-aware sleep: an island sleeps only when EVERY awake dynamic member stays below
+    // both velocity thresholds for at least sleep_time seconds.
+    // Already-sleeping members (including start_sleeping bodies with timer 0.0) are skipped so
+    // they do not pin min_timer at 0.0; duplicate indices are counted at most once.
+    pub fn update_sleep_island(
+        &mut self,
+        body_indices: &[]u32,
+        lin_thresh: f32,
+        ang_thresh: f32,
+        sleep_time: f32,
+        dt: f32,
+    ) -> bool {
+        if dt <= f32(0.0) || !is_finite_f32(dt) { return false }
+        lt2 := lin_thresh * lin_thresh
+        at2 := ang_thresh * ang_thresh
+        mut has_awake_dyn := false
+        mut min_timer := f32(1.0e30)
+        n := usize(self.alive.len)
+
+        for k in 0..body_indices.len {
+            idx := usize(body_indices[k])
+            if idx >= n { continue }
+            i := i32(idx)
+            if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { continue }
+            if self.allow_sleep[i] == u8(0) {
+                for m in 0..body_indices.len {
+                    mj := usize(body_indices[m])
+                    if mj < n && self.alive[i32(mj)] != u8(0) && self.body_type[i32(mj)] == BODY_DYNAMIC {
+                        self.sleep_timer[i32(mj)] = f32(0.0)
+                    }
+                }
+                return false
+            }
+            if self.sleeping[i] != u8(0) { continue }
+            has_awake_dyn = true
+            if self.lin_vel[i].length_sq() > lt2 || self.ang_vel[i].length_sq() > at2 {
+                for m in 0..body_indices.len {
+                    mj := usize(body_indices[m])
+                    if mj < n && self.alive[i32(mj)] != u8(0) && self.body_type[i32(mj)] == BODY_DYNAMIC {
+                        self.sleep_timer[i32(mj)] = f32(0.0)
+                    }
+                }
+                return false
+            }
+            t := self.sleep_timer[i].max(f32(0.0)) + dt
+            if t < min_timer { min_timer = t }
+        }
+
+        if !has_awake_dyn { return false }
+        // Negate updated timers temporarily so duplicate indices in body_indices increment once.
+        for k in 0..body_indices.len {
+            idx := usize(body_indices[k])
+            if idx >= n { continue }
+            i := i32(idx)
+            if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { continue }
+            if self.sleeping[i] == u8(0) && self.sleep_timer[i] >= f32(0.0) {
+                self.sleep_timer[i] = -(self.sleep_timer[i] + dt)
+            }
+        }
+        for k in 0..body_indices.len {
+            idx := usize(body_indices[k])
+            if idx >= n { continue }
+            i := i32(idx)
+            if self.sleep_timer[i] < f32(0.0) {
+                self.sleep_timer[i] = -self.sleep_timer[i]
+            }
+        }
+        if min_timer >= sleep_time {
+            for k in 0..body_indices.len {
+                idx := usize(body_indices[k])
+                if idx < n { self.sleep_slot(idx) }
+            }
+            return true
+        }
+        false
+    }
+
+    pub fn update_sleep_all(
+        &mut self,
+        lin_thresh: f32,
+        ang_thresh: f32,
+        sleep_time: f32,
+        dt: f32,
+    ) -> u32 {
+        n := self.alive.len
+        mut transitions := u32(0)
+        for i in 0..n {
+            if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { continue }
+            was_sleeping := self.sleeping[i] != u8(0)
+            now_sleeping := self.update_sleep_body(usize(i), lin_thresh, ang_thresh, sleep_time, dt)
+            if !was_sleeping && now_sleeping {
+                transitions = transitions + u32(1)
+            }
+        }
+        transitions
+    }
+
+    // ---- Rigid Body Transform, Force, Torque & Impulse Ops ----
+
+    pub fn add_force(&mut self, id: BodyId, f: Vec3) {
+        if !self.is_alive(id) || !is_finite_vec3(f) { return }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return }
+        if f.length_sq() > f32(0.0) {
+            self.force[idx] = self.force[idx].add(f)
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn add_force_at_point(&mut self, id: BodyId, f: Vec3, world_point: Vec3) {
+        if !self.is_alive(id) || !is_finite_vec3(f) || !is_finite_vec3(world_point) { return }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return }
+        if f.length_sq() > f32(0.0) {
+            r := world_point.sub(self.pos[idx])
+            self.force[idx] = self.force[idx].add(f)
+            self.torque[idx] = self.torque[idx].add(r.cross(f))
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn add_torque(&mut self, id: BodyId, t: Vec3) {
+        if !self.is_alive(id) || !is_finite_vec3(t) { return }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return }
+        if t.length_sq() > f32(0.0) {
+            self.torque[idx] = self.torque[idx].add(t)
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn apply_impulse(&mut self, id: BodyId, impulse: Vec3) {
+        if !self.is_alive(id) || !is_finite_vec3(impulse) { return }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return }
+        if impulse.length_sq() > f32(0.0) {
+            self.lin_vel[idx] = self.lin_vel[idx].add(impulse.scale(self.inv_mass[idx]))
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec3, world_point: Vec3) {
+        if !self.is_alive(id) || !is_finite_vec3(impulse) || !is_finite_vec3(world_point) { return }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return }
+        if impulse.length_sq() > f32(0.0) {
+            r := world_point.sub(self.pos[idx])
+            self.lin_vel[idx] = self.lin_vel[idx].add(impulse.scale(self.inv_mass[idx]))
+            dw := self.inv_inertia_world[idx].mul_vec3(r.cross(impulse))
+            self.ang_vel[idx] = self.ang_vel[idx].add(dw)
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn set_pose(&mut self, id: BodyId, pos: Vec3, rot: Quat) {
+        if !self.is_alive(id) { return }
+        idx := id.index
+        if is_finite_vec3(pos) {
+            self.pos[idx] = pos
+        }
+        nq := rot.normalize_or_identity()
+        self.rot[idx] = nq
+        if self.body_type[idx] == BODY_DYNAMIC {
+            self.inv_inertia_world[idx] = rotate_diag_inertia(nq, self.inv_inertia_local[idx])
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn set_velocity(&mut self, id: BodyId, lin_vel: Vec3, ang_vel: Vec3) {
+        if !self.is_alive(id) { return }
+        idx := id.index
+        if self.body_type[idx] == BODY_STATIC { return }
+        lv := sanitize_vec3(lin_vel)
+        av := sanitize_vec3(ang_vel)
+        self.lin_vel[idx] = lv
+        self.ang_vel[idx] = av
+        if self.body_type[idx] == BODY_DYNAMIC && (lv.length_sq() > f32(0.0) || av.length_sq() > f32(0.0)) {
+            self.sleeping[idx] = u8(0)
+            self.sleep_timer[idx] = f32(0.0)
+        }
+    }
+
+    pub fn clear_forces(&mut self) {
+        n := usize(self.force.len)
+        if n == usize(0) { return }
+        z := F32x4::zero()
+        nf := n * usize(3)
+        mut pf := self.force.as_mut_ptr().cast<f32>().cast_mut()
+        mut pt := self.torque.as_mut_ptr().cast<f32>().cast_mut()
+        mut i := usize(0)
+        unsafe {
+            while i + usize(3) < nf {
+                z.store_unaligned(pf)
+                z.store_unaligned(pt)
+                pf = pf.add(usize(4))
+                pt = pt.add(usize(4))
+                i = i.wrapping_add(usize(4))
+            }
+            while i < nf {
+                pf.write(f32(0.0))
+                pt.write(f32(0.0))
+                pf = pf.add(usize(1))
+                pt = pt.add(usize(1))
+                i = i.wrapping_add(usize(1))
+            }
+        }
+    }
+
+    pub fn get_transform(&self, id: BodyId) -> Transform {
+        if !self.is_alive(id) { return Transform::identity() }
+        Transform::new(self.pos[id.index], self.rot[id.index])
+    }
+
+    pub fn get_velocity_at_point(&self, id: BodyId, world_point: Vec3) -> Vec3 {
+        if !self.is_alive(id) { return Vec3::zero() }
+        idx := id.index
+        r := world_point.sub(self.pos[idx])
+        self.lin_vel[idx].add(self.ang_vel[idx].cross(r))
+    }
+
+    pub fn get_angular_momentum(&self, id: BodyId) -> Vec3 {
+        if !self.is_alive(id) { return Vec3::zero() }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return Vec3::zero() }
+        iil := self.inv_inertia_local[idx]
+        ix := if iil.x > f32(0.0) { f32(1.0) / iil.x } else { f32(0.0) }
+        iy := if iil.y > f32(0.0) { f32(1.0) / iil.y } else { f32(0.0) }
+        iz := if iil.z > f32(0.0) { f32(1.0) / iil.z } else { f32(0.0) }
+        q := self.rot[idx]
+        wl := q.conjugate().rotate_vec3(self.ang_vel[idx])
+        q.rotate_vec3(Vec3::new(ix * wl.x, iy * wl.y, iz * wl.z))
+    }
+
+    pub fn get_kinetic_energy(&self, id: BodyId) -> f32 {
+        if !self.is_alive(id) { return f32(0.0) }
+        idx := id.index
+        if self.body_type[idx] != BODY_DYNAMIC { return f32(0.0) }
+        im := self.inv_mass[idx]
+        lin_e := if im > f32(0.0) {
+            f32(0.5) * self.lin_vel[idx].length_sq() / im
+        } else {
+            f32(0.0)
+        }
+        l := self.get_angular_momentum(id)
+        ang_e := f32(0.5) * self.ang_vel[idx].dot(l)
+        lin_e + ang_e
+    }
+
+    // ---- World Inverse Inertia & Tight World AABB Updaters ----
+
+    pub fn update_inv_inertia_world_slot(&mut self, idx: usize) {
+        if idx >= usize(self.alive.len) { return }
+        i := i32(idx)
+        if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC { return }
+        iil := self.inv_inertia_local[i]
+        unsafe {
+            write_inertia_world_ptr(
+                self.inv_inertia_world.as_mut_ptr().cast<f32>().cast_mut().add(idx * usize(9)),
+                self.rot.as_ptr().cast<f32>().add(idx * usize(4)),
+                iil.x,
+                iil.y,
+                iil.z,
+            )
+        }
+    }
+
+    pub fn update_inv_inertia_world(&mut self) {
+        n := usize(self.alive.len)
+        p_alive := self.alive.as_ptr()
+        p_type := self.body_type.as_ptr()
+        p_sleep := self.sleeping.as_ptr()
+        mut p_iil := self.inv_inertia_local.as_ptr().cast<f32>()
+        mut p_rot := self.rot.as_ptr().cast<f32>()
+        mut p_iiw := self.inv_inertia_world.as_mut_ptr().cast<f32>().cast_mut()
+        unsafe {
+            for i in 0..n {
+                if p_alive.add(i).read() != u8(0) &&
+                    p_type.add(i).read() == BODY_DYNAMIC &&
+                    p_sleep.add(i).read() == u8(0)
+                {
+                    ix := p_iil.read()
+                    iy := p_iil.add(usize(1)).read()
+                    iz := p_iil.add(usize(2)).read()
+                    if ix != iy || iy != iz {
+                        write_inertia_world_ptr(p_iiw, p_rot, ix, iy, iz)
+                    }
+                }
+                p_iil = p_iil.add(usize(3))
+                p_rot = p_rot.add(usize(4))
+                p_iiw = p_iiw.add(usize(9))
+            }
+        }
+    }
+
+    // Updates tight world AABBs for awake dynamic (and alive kinematic) bodies, skipping static & sleeping.
+    // `shapes` is parallel to BodyStore slots (one primary shape per body).
+    pub fn update_body_aabbs(&self, shapes: &[]Shape, out_aabbs: &mut []Aabb) {
+        n := self.alive.len.min(shapes.len).min(out_aabbs.len)
+        for i in 0..n {
+            if self.alive[i] == u8(0) || self.body_type[i] == BODY_STATIC || self.sleeping[i] != u8(0) {
+                continue
+            }
+            out_aabbs[i] = shapes[i].compute_aabb(self.pos[i], self.rot[i])
+        }
+    }
+
+    // ---- Scalar Reference Integrators (parity oracle + tail/slow-path fallback) ----
+
+    @inline(always)
+    fn integrate_velocity_one(
+        &mut self,
+        i: i32,
+        gravity: Vec3,
+        dt: f32,
+        max_lin: f32,
+        max_ang: f32,
+    ) {
+        if self.alive[i] == u8(0) || self.body_type[i] != BODY_DYNAMIC || self.sleeping[i] != u8(0) {
+            return
+        }
+        im := self.inv_mass[i]
+        gs := self.gravity_scale[i]
+        f := self.force[i]
+        lv0 := self.lin_vel[i]
+        ax := gravity.x * gs + f.x * im
+        ay := gravity.y * gs + f.y * im
+        az := gravity.z * gs + f.z * im
+        ld := f32(1.0) / (f32(1.0) + dt * self.lin_damping[i].max(f32(0.0)))
+        lv := Vec3::new((lv0.x + ax * dt) * ld, (lv0.y + ay * dt) * ld, (lv0.z + az * dt) * ld)
+        self.lin_vel[i] = clamp_speed_vec3(lv, max_lin)
+
+        mut av := self.ang_vel[i]
+        tq := self.torque[i]
+        if tq.x != f32(0.0) || tq.y != f32(0.0) || tq.z != f32(0.0) {
+            dw := self.inv_inertia_world[i].mul_vec3(tq)
+            av = Vec3::new(av.x + dw.x * dt, av.y + dw.y * dt, av.z + dw.z * dt)
+        }
+        iil := self.inv_inertia_local[i]
+        if iil.x != iil.y || iil.y != iil.z {
+            av = solve_gyroscopic_local(self.rot[i], av, iil, dt)
+        }
+        ad := f32(1.0) / (f32(1.0) + dt * self.ang_damping[i].max(f32(0.0)))
+        av = av.scale(ad)
+        self.ang_vel[i] = clamp_speed_vec3(av, max_ang)
+    }
+
+    @inline(always)
+    fn integrate_position_one(&mut self, i: i32, dt: f32, half_dt: f32) {
+        if self.alive[i] == u8(0) || self.body_type[i] == BODY_STATIC || self.sleeping[i] != u8(0) {
+            return
+        }
+        p := self.pos[i]
+        lv := self.lin_vel[i]
+        self.pos[i] = Vec3::new(lv.x.mul_add(dt, p.x), lv.y.mul_add(dt, p.y), lv.z.mul_add(dt, p.z))
+
+        av := self.ang_vel[i]
+        if av.x != f32(0.0) || av.y != f32(0.0) || av.z != f32(0.0) {
+            nq := integrate_quat_scalar(self.rot[i], av, half_dt)
+            self.rot[i] = nq
+            if self.body_type[i] == BODY_DYNAMIC {
+                iil := self.inv_inertia_local[i]
+                if iil.x != iil.y || iil.y != iil.z {
+                    self.inv_inertia_world[i] = rotate_diag_inertia(nq, iil)
+                }
+            }
+        }
+    }
+
+    pub fn integrate_velocities_scalar(
+        &mut self,
+        gravity: Vec3,
+        dt: f32,
+        max_lin: f32,
+        max_ang: f32,
+    ) {
+        if dt <= f32(0.0) || !is_finite_f32(dt) { return }
+        n := self.alive.len
+        for i in 0..n {
+            self.integrate_velocity_one(i, gravity, dt, max_lin, max_ang)
+        }
+    }
+
+    pub fn integrate_positions_scalar(&mut self, dt: f32) {
+        if dt <= f32(0.0) || !is_finite_f32(dt) { return }
+        half_dt := f32(0.5) * dt
+        n := self.alive.len
+        for i in 0..n {
+            self.integrate_position_one(i, dt, half_dt)
+        }
+    }
+
+    // ---- 4-Wide Packed-SIMD Integration Kernels (0 bl, minimal spills, exact scalar parity) ----
+    // Dunder 2.8.0 note: tuple-returning SIMD helpers (deinterleave/interleave/transpose) emit
+    // out-of-line bl+sret calls, so hot loops operate directly on packed F32x4 Q-regs (no tbl!)
+    // when parameters are uniform and outline rare mixed/force/torque/aniso/non-finite lanes.
+    // Note: forces/torques are preserved so substeps > 1 work; call clear_forces() at end of step.
+    pub fn integrate_velocities(
+        &mut self,
+        gravity: Vec3,
+        dt: f32,
+        max_lin: f32,
+        max_ang: f32,
+    ) {
+        if dt <= f32(0.0) || !is_finite_f32(dt) { return }
+        n := usize(self.alive.len)
+        if n == usize(0) { return }
+
+        gx_dt := gravity.x * dt
+        gy_dt := gravity.y * dt
+        gz_dt := gravity.z * dt
+        check_lin := max_lin > f32(0.0) && is_finite_f32(max_lin)
+        check_ang := max_ang > f32(0.0) && is_finite_f32(max_ang)
+        // If max(|x|,|y|,|z|) < max_speed / sqrt(3), then x^2+y^2+z^2 < max_speed^2 strictly.
+        lin_comp_thr := F32x4::splat(max_lin * f32(0.5773502))
+        ang_comp_thr := F32x4::splat(max_ang * f32(0.5773502))
+        g0_base := F32x4::new(gx_dt, gy_dt, gz_dt, gx_dt)
+        g1_base := F32x4::new(gy_dt, gz_dt, gx_dt, gy_dt)
+        g2_base := F32x4::new(gz_dt, gx_dt, gy_dt, gz_dt)
+
+        mut p_lv := self.lin_vel.as_mut_ptr().cast<f32>().cast_mut()
+        mut p_av := self.ang_vel.as_mut_ptr().cast<f32>().cast_mut()
+        mut p_f := self.force.as_ptr().cast<f32>()
+        mut p_t := self.torque.as_ptr().cast<f32>()
+        mut p_gs := self.gravity_scale.as_ptr()
+        mut p_ld := self.lin_damping.as_ptr()
+        mut p_ad := self.ang_damping.as_ptr()
+        mut p_iil := self.inv_inertia_local.as_ptr().cast<f32>()
+        mut p_rot := self.rot.as_ptr().cast<f32>()
+        p_alive := self.alive.as_ptr()
+        p_type := self.body_type.as_ptr()
+        p_sleep := self.sleeping.as_ptr()
+
+        mut i := usize(0)
+        unsafe {
+            while i + usize(3) < n {
+                all_active := p_alive.add(i).read() != u8(0) &&
+                    p_alive.add(i + usize(1)).read() != u8(0) &&
+                    p_alive.add(i + usize(2)).read() != u8(0) &&
+                    p_alive.add(i + usize(3)).read() != u8(0) &&
+                    p_type.add(i).read() == BODY_DYNAMIC &&
+                    p_type.add(i + usize(1)).read() == BODY_DYNAMIC &&
+                    p_type.add(i + usize(2)).read() == BODY_DYNAMIC &&
+                    p_type.add(i + usize(3)).read() == BODY_DYNAMIC &&
+                    p_sleep.add(i).read() == u8(0) &&
+                    p_sleep.add(i + usize(1)).read() == u8(0) &&
+                    p_sleep.add(i + usize(2)).read() == u8(0) &&
+                    p_sleep.add(i + usize(3)).read() == u8(0)
+
+                if all_active {
+                    f0 := F32x4::load_unaligned(p_f)
+                    f1 := F32x4::load_unaligned(p_f.add(usize(4)))
+                    f2 := F32x4::load_unaligned(p_f.add(usize(8)))
+                    f_any := U8x16::from_v128(f0.to_v128().bit_or(f1.to_v128()).bit_or(f2.to_v128())).any_nonzero()
+                    gs0 := p_gs.read()
+                    ld0 := p_ld.read()
+                    lin_uniform := !f_any &&
+                        p_gs.add(usize(1)).read() == gs0 &&
+                        p_gs.add(usize(2)).read() == gs0 &&
+                        p_gs.add(usize(3)).read() == gs0 &&
+                        p_ld.add(usize(1)).read() == ld0 &&
+                        p_ld.add(usize(2)).read() == ld0 &&
+                        p_ld.add(usize(3)).read() == ld0
+
+                    if lin_uniform {
+                        gs_v := F32x4::splat(gs0)
+                        ld_fac := F32x4::splat(f32(1.0) / (f32(1.0) + dt * ld0.max(f32(0.0))))
+                        v0 := g0_base.mul_add(gs_v, F32x4::load_unaligned(p_lv.cast_const())).mul(ld_fac)
+                        v1 := g1_base.mul_add(gs_v, F32x4::load_unaligned(p_lv.add(usize(4)).cast_const())).mul(ld_fac)
+                        v2 := g2_base.mul_add(gs_v, F32x4::load_unaligned(p_lv.add(usize(8)).cast_const())).mul(ld_fac)
+                        v0.store_unaligned(p_lv)
+                        v1.store_unaligned(p_lv.add(usize(4)))
+                        v2.store_unaligned(p_lv.add(usize(8)))
+
+                        if check_lin {
+                            nan_bits := v0.sub(v0).to_v128().bit_or(v1.sub(v1).to_v128()).bit_or(v2.sub(v2).to_v128())
+                            mx := v0.abs().max(v1.abs()).max(v2.abs())
+                            over := cmp_gt_f32x4(mx, lin_comp_thr)
+                            if U8x16::from_v128(nan_bits.bit_or(over)).any_nonzero() {
+                                for k in 0..4 {
+                                    ki := i32(i + usize(k))
+                                    self.lin_vel[ki] = clamp_speed_vec3(self.lin_vel[ki], max_lin)
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..4 {
+                            ki := i32(i + usize(k))
+                            im := self.inv_mass[ki]
+                            gsk := self.gravity_scale[ki]
+                            fk := self.force[ki]
+                            lv0 := self.lin_vel[ki]
+                            ax := gravity.x * gsk + fk.x * im
+                            ay := gravity.y * gsk + fk.y * im
+                            az := gravity.z * gsk + fk.z * im
+                            ld := f32(1.0) / (f32(1.0) + dt * self.lin_damping[ki].max(f32(0.0)))
+                            lv := Vec3::new((lv0.x + ax * dt) * ld, (lv0.y + ay * dt) * ld, (lv0.z + az * dt) * ld)
+                            self.lin_vel[ki] = clamp_speed_vec3(lv, max_lin)
+                        }
+                    }
+
+                    t0 := F32x4::load_unaligned(p_t)
+                    t1 := F32x4::load_unaligned(p_t.add(usize(4)))
+                    t2 := F32x4::load_unaligned(p_t.add(usize(8)))
+                    t_any := U8x16::from_v128(t0.to_v128().bit_or(t1.to_v128()).bit_or(t2.to_v128())).any_nonzero()
+                    if t_any {
+                        for k in 0..4 {
+                            ki := i32(i + usize(k))
+                            tq := self.torque[ki]
+                            if tq.x != f32(0.0) || tq.y != f32(0.0) || tq.z != f32(0.0) {
+                                dw := self.inv_inertia_world[ki].mul_vec3(tq)
+                                avk := self.ang_vel[ki]
+                                self.ang_vel[ki] = Vec3::new(
+                                    avk.x + dw.x * dt,
+                                    avk.y + dw.y * dt,
+                                    avk.z + dw.z * dt,
+                                )
+                            }
+                        }
+                    }
+
+                    // Scalar anisotropy check avoids deinterleave bl; exact Cayley for capsules.
+                    has_aniso := p_iil.read() != p_iil.add(usize(1)).read() ||
+                        p_iil.add(usize(1)).read() != p_iil.add(usize(2)).read() ||
+                        p_iil.add(usize(3)).read() != p_iil.add(usize(4)).read() ||
+                        p_iil.add(usize(4)).read() != p_iil.add(usize(5)).read() ||
+                        p_iil.add(usize(6)).read() != p_iil.add(usize(7)).read() ||
+                        p_iil.add(usize(7)).read() != p_iil.add(usize(8)).read() ||
+                        p_iil.add(usize(9)).read() != p_iil.add(usize(10)).read() ||
+                        p_iil.add(usize(10)).read() != p_iil.add(usize(11)).read()
+                    if has_aniso {
+                        for k in 0..4 {
+                            ko3 := usize(k * 3)
+                            ix := p_iil.add(ko3).read()
+                            iy := p_iil.add(ko3 + usize(1)).read()
+                            iz := p_iil.add(ko3 + usize(2)).read()
+                            if ix != iy || iy != iz {
+                                solve_gyro_one_ptr(
+                                    p_rot.add(usize(k * 4)),
+                                    p_av.add(ko3),
+                                    ix, iy, iz, dt,
+                                )
+                            }
+                        }
+                    }
+
+                    ad0 := p_ad.read()
+                    ang_uniform := p_ad.add(usize(1)).read() == ad0 &&
+                        p_ad.add(usize(2)).read() == ad0 &&
+                        p_ad.add(usize(3)).read() == ad0
+                    if ang_uniform {
+                        mut w0 := F32x4::load_unaligned(p_av.cast_const())
+                        mut w1 := F32x4::load_unaligned(p_av.add(usize(4)).cast_const())
+                        mut w2 := F32x4::load_unaligned(p_av.add(usize(8)).cast_const())
+                        if ad0 > f32(0.0) {
+                            ad_fac := F32x4::splat(f32(1.0) / (f32(1.0) + dt * ad0))
+                            w0 = w0.mul(ad_fac)
+                            w1 = w1.mul(ad_fac)
+                            w2 = w2.mul(ad_fac)
+                            w0.store_unaligned(p_av)
+                            w1.store_unaligned(p_av.add(usize(4)))
+                            w2.store_unaligned(p_av.add(usize(8)))
+                        }
+                        if check_ang {
+                            nan_w := w0.sub(w0).to_v128().bit_or(w1.sub(w1).to_v128()).bit_or(w2.sub(w2).to_v128())
+                            mx_w := w0.abs().max(w1.abs()).max(w2.abs())
+                            over_w := cmp_gt_f32x4(mx_w, ang_comp_thr)
+                            if U8x16::from_v128(nan_w.bit_or(over_w)).any_nonzero() {
+                                for k in 0..4 {
+                                    ki := i32(i + usize(k))
+                                    self.ang_vel[ki] = clamp_speed_vec3(self.ang_vel[ki], max_ang)
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..4 {
+                            ki := i32(i + usize(k))
+                            ad := f32(1.0) / (f32(1.0) + dt * self.ang_damping[ki].max(f32(0.0)))
+                            self.ang_vel[ki] = clamp_speed_vec3(self.ang_vel[ki].scale(ad), max_ang)
+                        }
+                    }
+                } else {
+                    for k in 0..4 {
+                        self.integrate_velocity_one(i32(i + usize(k)), gravity, dt, max_lin, max_ang)
+                    }
+                }
+
+                p_lv = p_lv.add(usize(12))
+                p_av = p_av.add(usize(12))
+                p_f = p_f.add(usize(12))
+                p_t = p_t.add(usize(12))
+                p_gs = p_gs.add(usize(4))
+                p_ld = p_ld.add(usize(4))
+                p_ad = p_ad.add(usize(4))
+                p_iil = p_iil.add(usize(12))
+                p_rot = p_rot.add(usize(16))
+                i = i.wrapping_add(usize(4))
+            }
+
+            while i < n {
+                self.integrate_velocity_one(i32(i), gravity, dt, max_lin, max_ang)
+                i = i.wrapping_add(usize(1))
+            }
+        }
+    }
+
+    pub fn integrate_positions(&mut self, dt: f32) {
+        if dt <= f32(0.0) || !is_finite_f32(dt) { return }
+        n := usize(self.alive.len)
+        if n == usize(0) { return }
+
+        half_dt := f32(0.5) * dt
+        dt_v := F32x4::splat(dt)
+
+        mut p_pos := self.pos.as_mut_ptr().cast<f32>().cast_mut()
+        mut p_lv := self.lin_vel.as_ptr().cast<f32>()
+        mut p_av := self.ang_vel.as_ptr().cast<f32>()
+        mut p_rot := self.rot.as_mut_ptr().cast<f32>().cast_mut()
+        mut p_iil := self.inv_inertia_local.as_ptr().cast<f32>()
+        mut p_iiw := self.inv_inertia_world.as_mut_ptr().cast<f32>().cast_mut()
+        p_alive := self.alive.as_ptr()
+        p_type := self.body_type.as_ptr()
+        p_sleep := self.sleeping.as_ptr()
+
+        mut i := usize(0)
+        unsafe {
+            while i + usize(3) < n {
+                all_active := p_alive.add(i).read() != u8(0) &&
+                    p_alive.add(i + usize(1)).read() != u8(0) &&
+                    p_alive.add(i + usize(2)).read() != u8(0) &&
+                    p_alive.add(i + usize(3)).read() != u8(0) &&
+                    p_type.add(i).read() != BODY_STATIC &&
+                    p_type.add(i + usize(1)).read() != BODY_STATIC &&
+                    p_type.add(i + usize(2)).read() != BODY_STATIC &&
+                    p_type.add(i + usize(3)).read() != BODY_STATIC &&
+                    p_sleep.add(i).read() == u8(0) &&
+                    p_sleep.add(i + usize(1)).read() == u8(0) &&
+                    p_sleep.add(i + usize(2)).read() == u8(0) &&
+                    p_sleep.add(i + usize(3)).read() == u8(0)
+
+                if all_active {
+                    // Direct packed-SIMD pos += lin_vel * dt (3 fmla.4s, 0 tbl, 0 bl, 0 spills!).
+                    v0 := F32x4::load_unaligned(p_lv)
+                    v1 := F32x4::load_unaligned(p_lv.add(usize(4)))
+                    v2 := F32x4::load_unaligned(p_lv.add(usize(8)))
+                    v0.mul_add(dt_v, F32x4::load_unaligned(p_pos.cast_const())).store_unaligned(p_pos)
+                    v1.mul_add(dt_v, F32x4::load_unaligned(p_pos.add(usize(4)).cast_const())).store_unaligned(p_pos.add(usize(4)))
+                    v2.mul_add(dt_v, F32x4::load_unaligned(p_pos.add(usize(8)).cast_const())).store_unaligned(p_pos.add(usize(8)))
+
+                    // Check if any angular velocity in this 4-body block is nonzero.
+                    a0 := F32x4::load_unaligned(p_av)
+                    a1 := F32x4::load_unaligned(p_av.add(usize(4)))
+                    a2 := F32x4::load_unaligned(p_av.add(usize(8)))
+                    if U8x16::from_v128(a0.to_v128().bit_or(a1.to_v128()).bit_or(a2.to_v128())).any_nonzero() {
+                        // Flat scalar 4-quat update: 0 tbl.16b, 0 transpose_4x4 bl, 0 spills.
+                        for k in 0..4 {
+                            ko3 := usize(k * 3)
+                            wx := p_av.add(ko3).read()
+                            wy := p_av.add(ko3 + usize(1)).read()
+                            wz := p_av.add(ko3 + usize(2)).read()
+                            if wx != f32(0.0) || wy != f32(0.0) || wz != f32(0.0) {
+                                ko4 := usize(k * 4)
+                                qx := p_rot.add(ko4).read()
+                                qy := p_rot.add(ko4 + usize(1)).read()
+                                qz := p_rot.add(ko4 + usize(2)).read()
+                                qw := p_rot.add(ko4 + usize(3)).read()
+
+                                dqx := wx.mul_add(qw, wy.mul_add(qz, -(wz * qy)))
+                                dqy := wy.mul_add(qw, wz.mul_add(qx, -(wx * qz)))
+                                dqz := wz.mul_add(qw, wx.mul_add(qy, -(wy * qx)))
+                                dqw := -(wx.mul_add(qx, wy.mul_add(qy, wz * qz)))
+
+                                nx := half_dt.mul_add(dqx, qx)
+                                ny := half_dt.mul_add(dqy, qy)
+                                nz := half_dt.mul_add(dqz, qz)
+                                nw := half_dt.mul_add(dqw, qw)
+
+                                l2 := nw.mul_add(nw, nz.mul_add(nz, ny.mul_add(ny, nx * nx)))
+                                if l2 <= f32(1.0e-24) || !is_finite_f32(l2) {
+                                    p_rot.add(ko4).write(f32(0.0))
+                                    p_rot.add(ko4 + usize(1)).write(f32(0.0))
+                                    p_rot.add(ko4 + usize(2)).write(f32(0.0))
+                                    p_rot.add(ko4 + usize(3)).write(f32(1.0))
+                                } else {
+                                    inv := f32(1.0) / l2.sqrt()
+                                    fqx := nx * inv
+                                    fqy := ny * inv
+                                    fqz := nz * inv
+                                    fqw := nw * inv
+                                    p_rot.add(ko4).write(fqx)
+                                    p_rot.add(ko4 + usize(1)).write(fqy)
+                                    p_rot.add(ko4 + usize(2)).write(fqz)
+                                    p_rot.add(ko4 + usize(3)).write(fqw)
+
+                                    if p_type.add(i + usize(k)).read() == BODY_DYNAMIC {
+                                        ix := p_iil.add(ko3).read()
+                                        iy := p_iil.add(ko3 + usize(1)).read()
+                                        iz := p_iil.add(ko3 + usize(2)).read()
+                                        if ix != iy || iy != iz {
+                                            write_inertia_world_ptr(
+                                                p_iiw.add(usize(k * 9)),
+                                                p_rot.add(ko4).cast_const(),
+                                                ix, iy, iz,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for k in 0..4 {
+                        self.integrate_position_one(i32(i + usize(k)), dt, half_dt)
+                    }
+                }
+
+                p_pos = p_pos.add(usize(12))
+                p_lv = p_lv.add(usize(12))
+                p_av = p_av.add(usize(12))
+                p_rot = p_rot.add(usize(16))
+                p_iil = p_iil.add(usize(12))
+                p_iiw = p_iiw.add(usize(36))
+                i = i.wrapping_add(usize(4))
+            }
+
+            while i < n {
+                self.integrate_position_one(i32(i), dt, half_dt)
+                i = i.wrapping_add(usize(1))
+            }
+        }
+    }
+}

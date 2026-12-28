@@ -1,0 +1,1038 @@
+capability unsafe
+
+import std.math as math
+import prick.mat.Mat3
+import prick.quat.Quat
+import prick.vec.Vec3
+import ..src.solver.{
+    ConstraintSolver,
+    IslandBuilder,
+    JointStore,
+    ManifoldCache,
+}
+import ..src.types.{
+    BODY_DYNAMIC,
+    BODY_KINEMATIC,
+    BODY_STATIC,
+    BodyId,
+    ColliderId,
+    ContactManifold,
+    ContactPoint,
+    INVALID_INDEX,
+    JointDesc,
+    MANIFOLD_FLAG_IS_SENSOR,
+    PhysicsConfig,
+    compute_tangent_basis,
+    is_finite_f32,
+    is_finite_vec3,
+}
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn box_inv_inertia_world(rot: Quat, inv_m: f32, hx: f32, hy: f32, hz: f32) -> Mat3 {
+    if inv_m <= f32(0.0) {
+        return Mat3::zero()
+    }
+    m := f32(1.0) / inv_m
+    ix := m * (hy * hy + hz * hz) / f32(3.0)
+    iy := m * (hx * hx + hz * hz) / f32(3.0)
+    iz := m * (hx * hx + hy * hy) / f32(3.0)
+    r := Mat3::from_mat3a(&rot.to_mat3a())
+    d := Mat3::from_cols(
+        Vec3::new(f32(1.0) / ix, f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.0), f32(1.0) / iy, f32(0.0)),
+        Vec3::new(f32(0.0), f32(0.0), f32(1.0) / iz),
+    )
+    r.mul(&d).mul(&r.transpose())
+}
+
+fn sphere_inv_inertia(inv_m: f32, radius: f32) -> Mat3 {
+    if inv_m <= f32(0.0) {
+        return Mat3::zero()
+    }
+    m := f32(1.0) / inv_m
+    i := f32(0.4) * m * radius * radius
+    inv_i := f32(1.0) / i
+    Mat3::from_cols(
+        Vec3::new(inv_i, f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.0), inv_i, f32(0.0)),
+        Vec3::new(f32(0.0), f32(0.0), inv_i),
+    )
+}
+
+fn make_floor_contact(
+    floor_idx: u32,
+    body_idx: u32,
+    point_world: Vec3,
+    normal: Vec3,
+    pen: f32,
+    friction: f32,
+    restitution: f32,
+    fid: u32,
+) -> ContactManifold {
+    mut m := ContactManifold::empty()
+    m.body_a = BodyId::new(floor_idx, u32(1))
+    m.body_b = BodyId::new(body_idx, u32(1))
+    m.collider_a = ColliderId::new(floor_idx, u32(1))
+    m.collider_b = ColliderId::new(body_idx, u32(1))
+    m.set_normal(normal)
+    m.friction = friction
+    m.restitution = restitution
+    // Normal points A (floor) -> B (body), so world_a is further along +normal than world_b when overlapping.
+    wa := point_world.add(normal.scale(pen))
+    wb := point_world
+    m.push_point(ContactPoint::new(wa, wb, wa, wb, normal, pen, fid))
+    m
+}
+
+fn make_box_pair_manifold(
+    ia: u32,
+    ib: u32,
+    pos_a: Vec3,
+    rot_a: Quat,
+    pos_b: Vec3,
+    rot_b: Quat,
+    half: f32,
+    friction: f32,
+) -> ContactManifold {
+    mut m := ContactManifold::empty()
+    m.body_a = BodyId::new(ia, u32(1))
+    m.body_b = BodyId::new(ib, u32(1))
+    m.collider_a = ColliderId::new(ia, u32(1))
+    m.collider_b = ColliderId::new(ib, u32(1))
+    n := rot_a.rotate_vec3(Vec3::unit_y())
+    m.set_normal(n)
+    m.friction = friction
+    m.restitution = f32(0.0)
+    top_d := pos_a.dot(n) + half
+    ra_inv := rot_a.conjugate()
+    offsets := [f32(-0.5), f32(0.5)]
+    mut fid := u32(1)
+    for ox in offsets {
+        for oz in offsets {
+            lc := Vec3::new(ox, -half, oz)
+            wb := pos_b.add(rot_b.rotate_vec3(lc))
+            pen := top_d - wb.dot(n)
+            if pen >= f32(-0.02) {
+                wa := wb.add(n.scale(pen))
+                m.push_point(ContactPoint::new(wa, wb, ra_inv.rotate_vec3(wa.sub(pos_a)), lc, n, pen, fid))
+            }
+            fid = fid + u32(1)
+        }
+    }
+    m
+}
+
+// ---- 1. Elastic bounce restitution ----
+
+@test fn solver_elastic_bounce_restitution() {
+    dt := f32(1.0) / f32(60.0)
+    cfg := PhysicsConfig::default()
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(0.5), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(-5.0), f32(0.0))]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    ii: []Mat3 = [Mat3::zero(), sphere_inv_inertia(f32(1.0), f32(0.5))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    mut manifolds: []ContactManifold = [
+        make_floor_contact(u32(0), u32(1), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.0), f32(1.0), u32(1)),
+    ]
+    mut joints := JointStore::new()
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+    assert(approx(lv[1].y, f32(5.0), f32(1.0e-3)))
+    assert(approx(lv[1].x, f32(0.0), f32(1.0e-5)))
+    assert(is_finite_vec3(pos[1]) && is_finite_vec3(lv[1]))
+
+    // Partial restitution e = 0.8 from v = -4.0 -> +3.2 even with deep overlap (0.15m)!
+    lv[1] = Vec3::new(f32(0.0), f32(-4.0), f32(0.0))
+    pos[1] = Vec3::new(f32(0.0), f32(0.35), f32(0.0))
+    manifolds[0] = make_floor_contact(u32(0), u32(1), Vec3::zero(), Vec3::unit_y(), f32(0.15), f32(0.0), f32(0.8), u32(2))
+    cache.clear()
+    solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+    assert(approx(lv[1].y, f32(3.2), f32(1.0e-3)))
+}
+
+// ---- 2. Inelastic landing & deep overlap zero Baumgarte bounce ----
+
+@test fn solver_inelastic_no_microbounce_and_no_baumgarte_explosion() {
+    dt := f32(1.0) / f32(60.0)
+    cfg := PhysicsConfig::default()
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(0.3), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(-0.4), f32(0.0))]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    ii: []Mat3 = [Mat3::zero(), sphere_inv_inertia(f32(1.0), f32(0.5))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    // Even with restitution = 0.9, speed below restitution_threshold (1.0) must NOT bounce.
+    mut manifolds: []ContactManifold = [
+        make_floor_contact(u32(0), u32(1), Vec3::zero(), Vec3::unit_y(), f32(0.2), f32(0.5), f32(0.9), u32(1)),
+    ]
+    mut joints := JointStore::new()
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+    // Hard relax strips overlap bias velocity -> zero upward bounce!
+    assert(lv[1].y.abs() <= f32(1.0e-3))
+    // Overlap strictly decreased without exploding upward.
+    assert(pos[1].y > f32(0.3) && pos[1].y < f32(0.5))
+}
+
+// ---- 3. Inclined plane Coulomb friction (hold vs slide) ----
+
+fn run_incline(angle_rad: f32, mu: f32, steps: usize) -> f32 {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+    n := Vec3::new(angle_rad.sin(), angle_rad.cos(), f32(0.0)).normalize()
+    slope_dir := Vec3::new(angle_rad.cos(), -angle_rad.sin(), f32(0.0)).normalize()
+
+    mut pos: []Vec3 = [Vec3::zero(), n.scale(f32(0.5))]
+    mut rot: []Quat = [Quat::identity(), Quat::from_rotation_z(-angle_rad)]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    mut ii: []Mat3 = [Mat3::zero(), box_inv_inertia_world(rot[1], f32(1.0), f32(0.5), f32(0.5), f32(0.5))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    mut joints := JointStore::new()
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    mut step := usize(0)
+    while step < steps {
+        lv[1] = lv[1].add(cfg.gravity.scale(dt))
+        ii[1] = box_inv_inertia_world(rot[1], f32(1.0), f32(0.5), f32(0.5), f32(0.5))
+        dist := pos[1].dot(n) - f32(0.5)
+        pen := (-dist).max(f32(0.0))
+        mut m := ContactManifold::empty()
+        m.body_a = BodyId::new(u32(0), u32(1))
+        m.body_b = BodyId::new(u32(1), u32(1))
+        m.collider_a = ColliderId::new(u32(0), u32(1))
+        m.collider_b = ColliderId::new(u32(1), u32(1))
+        m.set_normal(n)
+        m.friction = mu
+        m.restitution = f32(0.0)
+        tangent := slope_dir
+        side := Vec3::unit_z()
+        base := pos[1].sub(n.scale(f32(0.5)))
+        mut fid := u32(1)
+        for s0 in [f32(-0.4), f32(0.4)] {
+            for s1 in [f32(-0.4), f32(0.4)] {
+                wb := base.add(tangent.scale(s0)).add(side.scale(s1))
+                wa := wb.add(n.scale(pen))
+                m.push_point(ContactPoint::new(wa, wb, wa, wb.sub(pos[1]), n, pen, fid))
+                fid = fid + u32(1)
+            }
+        }
+        mut manifolds: []ContactManifold = [m]
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        step = step + usize(1)
+    }
+    pos[1].dot(slope_dir)
+}
+
+@test fn solver_inclined_plane_friction() {
+    // 20 deg: tan(20 deg) ~= 0.364 < mu = 0.5 -> static friction holds!
+    disp_hold := run_incline(f32(0.34906585), f32(0.5), usize(120))
+    assert(disp_hold.abs() < f32(0.02))
+
+    // 35 deg: tan(35 deg) ~= 0.700 > mu = 0.3 -> slides down slope!
+    disp_slide := run_incline(f32(0.61086524), f32(0.3), usize(120))
+    assert(disp_slide > f32(3.0))
+}
+
+// ---- 4. Two-body momentum & energy conservation ----
+
+@test fn solver_two_body_momentum_conservation() {
+    dt := f32(1.0) / f32(60.0)
+    cfg := PhysicsConfig::default()
+    m_a := f32(1.0)
+    m_b := f32(3.0)
+    inv_a := f32(1.0) / m_a
+    inv_b := f32(1.0) / m_b
+
+    mut pos: []Vec3 = [Vec3::new(f32(-0.5), f32(0.0), f32(0.0)), Vec3::new(f32(0.5), f32(0.0), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::new(f32(6.0), f32(0.0), f32(0.0)), Vec3::new(f32(-2.0), f32(0.0), f32(0.0))]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [inv_a, inv_b]
+    ii: []Mat3 = [sphere_inv_inertia(inv_a, f32(0.5)), sphere_inv_inertia(inv_b, f32(0.5))]
+    bt: []u8 = [BODY_DYNAMIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    p_init := lv[0].scale(m_a).add(lv[1].scale(m_b))
+    ke_init := f32(0.5) * (m_a * lv[0].length_sq() + m_b * lv[1].length_sq())
+
+    mut m := ContactManifold::empty()
+    m.body_a = BodyId::new(u32(0), u32(1))
+    m.body_b = BodyId::new(u32(1), u32(1))
+    m.collider_a = ColliderId::new(u32(0), u32(1))
+    m.collider_b = ColliderId::new(u32(1), u32(1))
+    m.set_normal(Vec3::unit_x())
+    m.friction = f32(0.0)
+    m.restitution = f32(1.0)
+    m.push_point(ContactPoint::new(Vec3::zero(), Vec3::zero(), Vec3::new(f32(0.5), f32(0.0), f32(0.0)), Vec3::new(f32(-0.5), f32(0.0), f32(0.0)), Vec3::unit_x(), f32(0.0), u32(1)))
+
+    mut manifolds: []ContactManifold = [m]
+    mut joints := JointStore::new()
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+
+    p_final := lv[0].scale(m_a).add(lv[1].scale(m_b))
+    ke_final := f32(0.5) * (m_a * lv[0].length_sq() + m_b * lv[1].length_sq())
+    assert(p_final.approx_eq(p_init, f32(1.0e-3)))
+    assert(approx(ke_final, ke_init, f32(0.05)))
+    // Exact 1D elastic solution: vA' = -6.0, vB' = +2.0.
+    assert(approx(lv[0].x, f32(-6.0), f32(1.0e-2)))
+    assert(approx(lv[1].x, f32(2.0), f32(1.0e-2)))
+}
+
+// ---- 5. Tall 12-box stack stability & warm-start speedup ----
+
+fn run_box_stack(count: usize, steps: usize, iters: u32, warm_start: bool) -> (f32, f32) {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.velocity_iters = iters
+    cfg.warm_start = warm_start
+    cfg.sleep_enabled = false
+
+    n_bodies := count + usize(1)
+    mut pos: []Vec3 = [Vec3::zero()]
+    mut rot: []Quat = [Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero()]
+    mut av: []Vec3 = [Vec3::zero()]
+    mut im: []f32 = [f32(0.0)]
+    mut ii: []Mat3 = [Mat3::zero()]
+    mut bt: []u8 = [BODY_STATIC]
+    mut sl: []u8 = [u8(0)]
+
+    mut k := usize(0)
+    while k < count {
+        pos.push(Vec3::new(f32(0.0), f32(0.5) + f32(k), f32(0.0)))
+        rot.push(Quat::identity())
+        lv.push(Vec3::zero())
+        av.push(Vec3::zero())
+        im.push(f32(1.0))
+        ii.push(box_inv_inertia_world(Quat::identity(), f32(1.0), f32(0.5), f32(0.5), f32(0.5)))
+        bt.push(BODY_DYNAMIC)
+        sl.push(u8(0))
+        k = k + usize(1)
+    }
+
+    mut joints := JointStore::new()
+    mut cache := ManifoldCache::with_capacity(usize(64))
+    mut solver := ConstraintSolver::with_capacity(n_bodies, usize(4))
+    mut manifolds: []ContactManifold = []
+
+    mut step := usize(0)
+    while step < steps {
+        mut i := usize(1)
+        while i < n_bodies {
+            lv[i] = lv[i].add(cfg.gravity.scale(dt))
+            ii[i] = box_inv_inertia_world(rot[i], f32(1.0), f32(0.5), f32(0.5), f32(0.5))
+            i = i + usize(1)
+        }
+        manifolds.clear()
+        // Ground contact for bottom box.
+        g := make_box_pair_manifold(u32(0), u32(1), Vec3::new(f32(0.0), f32(-0.5), f32(0.0)), Quat::identity(), pos[1], rot[1], f32(0.5), f32(0.6))
+        manifolds.push(g)
+        // Box-to-box contacts.
+        mut b := usize(1)
+        while b < count {
+            manifolds.push(make_box_pair_manifold(u32(b), u32(b + usize(1)), pos[b], rot[b], pos[b + usize(1)], rot[b + usize(1)], f32(0.5), f32(0.6)))
+            b = b + usize(1)
+        }
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        step = step + usize(1)
+    }
+    expected_top_y := f32(0.5) + f32(count - usize(1))
+    top := pos[count]
+    drift := (top.y - expected_top_y).abs()
+    horiz := (top.x * top.x + top.z * top.z).sqrt()
+    (drift, horiz)
+}
+
+@test fn solver_tall_box_stack_and_warm_start_speedup() {
+    // 15-box stack (15m tall) with default 8 iters + warm start stands upright over 360 steps!
+    (drift15, horiz15) := run_box_stack(usize(15), usize(360), u32(8), true)
+    assert(is_finite_f32(drift15) && is_finite_f32(horiz15))
+    assert(drift15 < f32(0.2))
+    assert(horiz15 < f32(0.2))
+
+    // With only 2 velocity iterations on an 8-box stack, warm start dramatically beats cold start!
+    (drift_warm, horiz_warm) := run_box_stack(usize(8), usize(120), u32(2), true)
+    (drift_cold, horiz_cold) := run_box_stack(usize(8), usize(120), u32(2), false)
+    assert(drift_warm < drift_cold)
+    assert(horiz_warm < horiz_cold)
+}
+
+// ---- 6. ManifoldCache matching, flipped keys, basis rotation & eviction ----
+
+@test fn solver_manifold_cache_matching_and_eviction() {
+    mut cache := ManifoldCache::with_capacity(usize(64))
+    cache.begin_step()
+
+    mut m := make_floor_contact(u32(2), u32(5), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(42))
+    m.points[0].normal_impulse = f32(7.5)
+    m.points[0].tangent1_impulse = f32(1.25)
+    m.points[0].tangent2_impulse = f32(-0.75)
+    cache.upsert_manifold(&m)
+    assert(cache.len() == usize(1))
+
+    // Lookup in canonical & swapped order.
+    (ok1, jn1, jt1, jt2) := cache.lookup_impulses(u32(2), u32(5), u32(2), u32(5), u32(42))
+    assert(ok1 && approx(jn1, f32(7.5), f32(1.0e-5)) && approx(jt1, f32(1.25), f32(1.0e-5)) && approx(jt2, f32(-0.75), f32(1.0e-5)))
+
+    (ok2, jn2, _, _) := cache.lookup_impulses(u32(5), u32(2), u32(5), u32(2), u32(42))
+    assert(ok2 && approx(jn2, f32(7.5), f32(1.0e-5)))
+
+    // Warm-start with rotated tangent basis re-projects friction accurately without flipping.
+    cache.begin_step()
+    mut m2 := make_floor_contact(u32(2), u32(5), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(42))
+    orig_f := m.tangent1.scale(f32(1.25)).add(m.tangent2.scale(f32(-0.75)))
+    m2.tangent1 = m.tangent2
+    m2.tangent2 = m.tangent1.neg()
+    mut arr: []ContactManifold = [m2]
+    matched := cache.warm_start_manifolds(&mut arr)
+    assert(matched == usize(1))
+    reproj_f := arr[0].tangent1.scale(arr[0].points[0].tangent1_impulse)
+        .add(arr[0].tangent2.scale(arr[0].points[0].tangent2_impulse))
+    assert(reproj_f.approx_eq(orig_f, f32(1.0e-5)))
+
+    // Insert many manifolds to force growth + probe chains, then prune stale ones cleanly.
+    mut k := u32(10)
+    while k < u32(90) {
+        mk := make_floor_contact(k, k + u32(1), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(1))
+        cache.upsert_manifold(&mk)
+        k = k + u32(1)
+    }
+    assert(cache.len() == usize(81))
+    cache.begin_step()
+    cache.begin_step()
+    cache.begin_step()
+    // Refresh only (2, 5).
+    _ := cache.warm_start_manifolds(&mut arr)
+    removed := cache.prune_stale(u32(1))
+    assert(removed == usize(80))
+    assert(cache.len() == usize(1))
+    (still, _, _, _) := cache.lookup_impulses(u32(2), u32(5), u32(2), u32(5), u32(42))
+    assert(still)
+}
+
+// ---- 7. IslandBuilder formation & sleep eligibility ----
+
+@test fn solver_islands_and_sleep_eligibility() {
+    // 0: static ground
+    // 1 <-> 2: connected resting dynamic pair (can sleep together)
+    // 3 <-> 4: connected pair where 4 is moving (neither sleeps!)
+    // 5: isolated slow body with allow_sleep = false (never sleeps!)
+    // 6: connected to 1 only via sensor (must be separate island!)
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC, BODY_DYNAMIC, BODY_DYNAMIC, BODY_DYNAMIC, BODY_DYNAMIC, BODY_DYNAMIC]
+    mut sl: []u8 = [u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)]
+    allow: []u8 = [u8(0), u8(1), u8(1), u8(1), u8(1), u8(0), u8(1)]
+    mut lv: []Vec3 = [
+        Vec3::zero(),
+        Vec3::new(f32(0.01), f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.01), f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.01), f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.5), f32(0.0), f32(0.0)),
+        Vec3::zero(),
+        Vec3::zero(),
+    ]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero(), Vec3::zero()]
+    mut timer: []f32 = [f32(0.0), f32(0.49), f32(0.49), f32(0.6), f32(0.0), f32(1.0), f32(0.6)]
+
+    mut m_ground1 := make_floor_contact(u32(0), u32(1), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(1))
+    mut m_ground3 := make_floor_contact(u32(0), u32(3), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(1))
+    mut m_12 := make_floor_contact(u32(1), u32(2), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(1))
+    mut m_sensor := make_floor_contact(u32(1), u32(6), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(1))
+    m_sensor.flags = MANIFOLD_FLAG_IS_SENSOR
+    manifolds: []ContactManifold = [m_ground1, m_ground3, m_12, m_sensor]
+
+    mut joints := JointStore::new()
+    _ := joints.create(&JointDesc::distance(BodyId::new(u32(3), u32(1)), BodyId::new(u32(4), u32(1)), Vec3::zero(), Vec3::zero(), f32(1.0)))
+
+    mut builder := IslandBuilder::new()
+    builder.build(usize(7), &bt, &sl, &manifolds, &joints)
+    // Expected islands: {1,2}, {3,4}, {5}, {6} => 4 islands!
+    assert(builder.island_count() == usize(4))
+    assert(builder.island_of(usize(0)) == INVALID_INDEX)
+    assert(builder.island_of(usize(1)) == builder.island_of(usize(2)))
+    assert(builder.island_of(usize(3)) == builder.island_of(usize(4)))
+    assert(builder.island_of(usize(1)) != builder.island_of(usize(3)))
+    assert(builder.island_of(usize(1)) != builder.island_of(usize(6)))
+    assert(builder.island_of(usize(5)) != builder.island_of(usize(1)))
+
+    cfg := PhysicsConfig::default()
+    slept := builder.update_sleep_eligibility(usize(7), &mut lv, &mut av, &mut timer, &allow, &bt, &mut sl, &cfg, f32(0.02))
+    // {1, 2} reach 0.51 >= 0.5 and sleep together; {6} also sleeps (3 total).
+    assert(slept == u32(3))
+    assert(sl[1] == u8(1) && sl[2] == u8(1))
+    assert(sl[3] == u8(0) && sl[4] == u8(0))
+    assert(sl[5] == u8(0))
+    assert(sl[6] == u8(1))
+}
+
+// ---- 8. DistanceJoint pendulum & range/spring ----
+
+@test fn solver_distance_joint_pendulum_and_limits() {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+    len := f32(2.0)
+
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::new(len, f32(0.0), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    ii: []Mat3 = [Mat3::zero(), sphere_inv_inertia(f32(1.0), f32(0.2))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    mut joints := JointStore::new()
+    jid := joints.create(&JointDesc::distance(
+        BodyId::new(u32(0), u32(1)),
+        BodyId::new(u32(1), u32(1)),
+        Vec3::zero(),
+        Vec3::zero(),
+        len,
+        ))
+    mut manifolds: []ContactManifold = []
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    mut max_len_err := f32(0.0)
+    mut step := usize(0)
+    while step < usize(240) {
+        lv[1] = lv[1].add(cfg.gravity.scale(dt))
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        err := (pos[1].length() - len).abs()
+        if err > max_len_err { max_len_err = err }
+        step = step + usize(1)
+    }
+    assert(max_len_err < f32(0.01))
+    assert(is_finite_vec3(pos[1]))
+
+    // Test unilateral min/max range joint stays inside [1.0, 2.5].
+    assert(joints.set_distance_range(jid, f32(1.0), f32(2.5)))
+    pos[1] = Vec3::new(f32(0.0), f32(-2.0), f32(0.0))
+    lv[1] = Vec3::new(f32(0.0), f32(-10.0), f32(0.0))
+    step = usize(0)
+    while step < usize(60) {
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        step = step + usize(1)
+    }
+    assert(pos[1].length() <= f32(2.52))
+    assert(pos[1].length() >= f32(0.98))
+}
+
+// ---- 9. BallSocketJoint anchor error < 1e-3 ----
+
+@test fn solver_ball_socket_anchor_precision() {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::new(f32(1.0), f32(0.0), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    mut ii: []Mat3 = [Mat3::zero(), box_inv_inertia_world(Quat::identity(), f32(1.0), f32(0.5), f32(0.2), f32(0.2))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    anchor_b := Vec3::new(f32(-1.0), f32(0.0), f32(0.0))
+    mut joints := JointStore::new()
+    _ := joints.create(&JointDesc::ball_socket(
+        BodyId::new(u32(0), u32(1)),
+        BodyId::new(u32(1), u32(1)),
+        Vec3::zero(),
+        anchor_b,
+        ))
+    mut manifolds: []ContactManifold = []
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    mut max_err := f32(0.0)
+    mut step := usize(0)
+    while step < usize(180) {
+        lv[1] = lv[1].add(cfg.gravity.scale(dt))
+        ii[1] = box_inv_inertia_world(rot[1], f32(1.0), f32(0.5), f32(0.2), f32(0.2))
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        wb := pos[1].add(rot[1].rotate_vec3(anchor_b))
+        err := wb.length()
+        if err > max_err { max_err = err }
+        step = step + usize(1)
+    }
+    assert(max_err < f32(1.0e-3))
+}
+
+// ---- 10. HingeJoint axis, limits & motor ----
+
+@test fn solver_hinge_axis_limits_and_motor() {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::new(f32(1.0), f32(0.0), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::new(f32(2.0), f32(0.0), f32(5.0))]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    mut ii: []Mat3 = [Mat3::zero(), box_inv_inertia_world(Quat::identity(), f32(1.0), f32(0.5), f32(0.2), f32(0.2))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    mut joints := JointStore::new()
+    hid := joints.create(&JointDesc::hinge(
+        BodyId::new(u32(0), u32(1)),
+        BodyId::new(u32(1), u32(1)),
+        Vec3::zero(),
+        Vec3::new(f32(-1.0), f32(0.0), f32(0.0)),
+        Vec3::unit_y(),
+        Vec3::unit_y(),
+        ))
+    assert(joints.set_motor(hid, true, f32(3.0), f32(50.0)))
+
+    mut manifolds: []ContactManifold = []
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+
+    // Motor drives omega.y -> 3.0 while 5-DOF hinge keeps axis strictly along +Y!
+    mut step := usize(0)
+    while step < usize(40) {
+        ii[1] = box_inv_inertia_world(rot[1], f32(1.0), f32(0.5), f32(0.2), f32(0.2))
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        step = step + usize(1)
+    }
+    ax_b := rot[1].rotate_vec3(Vec3::unit_y())
+    assert(ax_b.dot(Vec3::unit_y()) > f32(0.9999))
+    assert(approx(av[1].y, f32(3.0), f32(0.05)))
+    assert(av[1].x.abs() < f32(1.0e-3) && av[1].z.abs() < f32(1.0e-3))
+
+    // Disable motor, enable limit [-0.5, +0.5] rad, spin fast -> clamped inside limit!
+    assert(joints.set_motor(hid, false, f32(0.0), f32(0.0)))
+    assert(joints.set_limits(hid, true, f32(-0.5), f32(0.5)))
+    rot[1] = Quat::from_rotation_y(f32(0.0))
+    av[1] = Vec3::new(f32(0.0), f32(10.0), f32(0.0))
+    step = usize(0)
+    while step < usize(40) {
+        ii[1] = box_inv_inertia_world(rot[1], f32(1.0), f32(0.5), f32(0.2), f32(0.2))
+        solver.solve_step(&mut manifolds, &mut joints, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+        step = step + usize(1)
+    }
+    (ref_a, _) := compute_tangent_basis(Vec3::unit_y())
+    ref_b := rot[1].rotate_vec3(ref_a)
+    angle := f32(math.atan2(f64(ref_a.cross(ref_b).dot(Vec3::unit_y())), f64(ref_a.dot(ref_b))))
+    assert(angle <= f32(0.53) && angle >= f32(-0.53))
+}
+
+// ---- 11. JointStore handle recycling & degenerate zero-NaN safety ----
+
+@test fn solver_joint_handles_and_degenerate_safety() {
+    mut js := JointStore::with_capacity(usize(2))
+    j0 := js.create(&JointDesc::distance(BodyId::new(u32(0), u32(1)), BodyId::new(u32(1), u32(1)), Vec3::zero(), Vec3::zero(), f32(1.0)))
+    assert(js.is_alive(j0))
+    assert(js.live_count() == usize(1))
+    assert(js.remove(j0))
+    assert(!js.is_alive(j0))
+    assert(js.live_count() == usize(0))
+    j1 := js.create(&JointDesc::distance(BodyId::new(u32(0), u32(1)), BodyId::new(u32(1), u32(1)), Vec3::zero(), Vec3::zero(), f32(1.0)))
+    assert(j1.index == j0.index && j1.gen != j0.gen)
+    assert(!js.is_alive(j0) && js.is_alive(j1))
+
+    // Zero-length normal, kinematic-vs-static pair, zero dt must never NaN/Inf.
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::new(f32(1.0), f32(2.0), f32(3.0))]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    ii: []Mat3 = [Mat3::zero(), Mat3::zero()]
+    bt: []u8 = [BODY_STATIC, BODY_KINEMATIC]
+    sl: []u8 = [u8(0), u8(0)]
+    mut m := ContactManifold::empty()
+    m.body_a = BodyId::new(u32(0), u32(1))
+    m.body_b = BodyId::new(u32(1), u32(1))
+    m.normal = Vec3::zero()
+    m.push_point(ContactPoint::zero())
+    mut manifolds: []ContactManifold = [m]
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+    cfg := PhysicsConfig::default()
+    solver.solve_step(&mut manifolds, &mut js, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, f32(0.0))
+    assert(is_finite_vec3(pos[1]) && is_finite_vec3(lv[1]) && is_finite_vec3(av[1]))
+    assert(solver.contact_constraint_count() == usize(0))
+}
+
+// ---- 12. Verifier regression tests (speculative gap, soft spring relax, NaN sleep) ----
+
+@test fn solver_verifier_regressions() {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+
+    // (1a) Speculative gap (pen = -0.20 => sep = +0.20) with slow approach (v = -3.0):
+    // closes only 0.05 < 0.20 in dt -> MUST keep v.y == -3.0 (no mid-air ghost-stop!).
+    mut pos: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(0.7), f32(0.0))]
+    mut rot: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(-3.0), f32(0.0))]
+    mut av: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    im: []f32 = [f32(0.0), f32(1.0)]
+    ii: []Mat3 = [Mat3::zero(), sphere_inv_inertia(f32(1.0), f32(0.5))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+    mut manifolds: []ContactManifold = [
+        make_floor_contact(u32(0), u32(1), Vec3::new(f32(0.0), f32(0.2), f32(0.0)), Vec3::unit_y(), f32(-0.2), f32(0.5), f32(0.0), u32(1)),
+    ]
+    mut js := JointStore::new()
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+    solver.solve_step(&mut manifolds, &mut js, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+    assert(approx(lv[1].y, f32(-3.0), f32(1.0e-4)))
+
+    // (1b) Same speculative gap (sep = +0.20) with fast approach (v = -18.0):
+    // clamped by bias = sep / dt = 12.0 during solve_velocities -> lands at v.y == -12.0!
+    pos[1] = Vec3::new(f32(0.0), f32(0.7), f32(0.0))
+    lv[1] = Vec3::new(f32(0.0), f32(-18.0), f32(0.0))
+    cache.clear()
+    manifolds[0] = make_floor_contact(u32(0), u32(1), Vec3::new(f32(0.0), f32(0.2), f32(0.0)), Vec3::unit_y(), f32(-0.2), f32(0.5), f32(0.0), u32(1))
+    solver.solve_step(&mut manifolds, &mut js, &mut cache, &mut pos, &mut rot, &mut lv, &mut av, &im, &ii, &bt, &sl, &cfg, dt)
+    assert(approx(lv[1].y, f32(-12.0), f32(1.0e-3)))
+
+    // (2) Soft spring DistanceJoint (hertz = 2.0, damping_ratio = 0.2):
+    // hard relax_velocities MUST skip soft joints so spring velocity & compliance survive.
+    mut p2: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(-1.5), f32(0.0))]
+    mut r2: []Quat = [Quat::identity(), Quat::identity()]
+    mut l2: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(-2.0), f32(0.0))]
+    mut a2: []Vec3 = [Vec3::zero(), Vec3::zero()]
+    mut js2 := JointStore::new()
+    jid := js2.create(&JointDesc::distance(BodyId::new(u32(0), u32(1)), BodyId::new(u32(1), u32(1)), Vec3::zero(), Vec3::zero(), f32(1.0)))
+    assert(js2.set_distance_spring(jid, f32(2.0), f32(0.2)))
+    mut empty_m: []ContactManifold = []
+    mut c2 := ManifoldCache::new()
+    mut s2 := ConstraintSolver::new()
+    s2.solve_step(&mut empty_m, &mut js2, &mut c2, &mut p2, &mut r2, &mut l2, &mut a2, &im, &ii, &bt, &sl, &cfg, dt)
+    // Hard relax would have forced l2[1].y == 0.0; soft spring preserves outward velocity (slowed gently).
+    assert(l2[1].y < f32(-0.5) && l2[1].y > f32(-2.0))
+    assert(is_finite_vec3(p2[1]) && is_finite_vec3(l2[1]))
+
+    // (3) NaN velocity body must NOT silently be put to sleep.
+    mut bt3: []u8 = [BODY_DYNAMIC]
+    mut sl3: []u8 = [u8(0)]
+    allow3: []u8 = [u8(1)]
+    mut timer3: []f32 = [f32(1.0)]
+    nan_v := f32(0.0) / f32(0.0)
+    mut lv3: []Vec3 = [Vec3::new(nan_v, f32(0.0), f32(0.0))]
+    mut av3: []Vec3 = [Vec3::zero()]
+    mut builder := IslandBuilder::new()
+    builder.build(usize(1), &bt3, &sl3, &empty_m, &js)
+    mut cfg_sleep := PhysicsConfig::default()
+    slept := builder.update_sleep_eligibility(usize(1), &mut lv3, &mut av3, &mut timer3, &allow3, &bt3, &mut sl3, &cfg_sleep, dt)
+    assert(slept == u32(0))
+    assert(sl3[0] == u8(0))
+}
+
+// ---- 13. Spatial proximity warm-start fallback & ContactIso1 fast-path parity ----
+
+@test fn solver_cache_spatial_fallback_and_iso1_fast_path() {
+    // (1) Spatial proximity fallback: simulate feature_id flip on 3 of 4 corners (< 0.05m local drift).
+    mut cache := ManifoldCache::with_capacity(usize(64))
+    cache.begin_step()
+    mut m0 := make_box_pair_manifold(
+        u32(0), u32(1), Vec3::new(f32(0.0), f32(-0.5), f32(0.0)), Quat::identity(),
+        Vec3::new(f32(0.0), f32(0.5), f32(0.0)), Quat::identity(), f32(0.5), f32(0.6),
+    )
+    m0.points[0].feature_id = u32(101); m0.points[0].normal_impulse = f32(1.0)
+    m0.points[1].feature_id = u32(102); m0.points[1].normal_impulse = f32(2.0)
+    m0.points[2].feature_id = u32(103); m0.points[2].normal_impulse = f32(3.0)
+    m0.points[3].feature_id = u32(104); m0.points[3].normal_impulse = f32(4.0)
+    m0.points[2].tangent1_impulse = f32(0.5)
+    cache.upsert_manifold(&m0)
+
+    cache.begin_step()
+    mut m1 := make_box_pair_manifold(
+        u32(0), u32(1), Vec3::new(f32(0.0), f32(-0.5), f32(0.0)), Quat::identity(),
+        Vec3::new(f32(0.002), f32(0.5), f32(0.001)), Quat::identity(), f32(0.5), f32(0.6),
+    )
+    // Flip 3 of 4 feature IDs completely; keep point 1 matching.
+    m1.points[0].feature_id = u32(9990)
+    m1.points[1].feature_id = u32(102)
+    m1.points[2].feature_id = u32(9992)
+    m1.points[3].feature_id = u32(9993)
+    mut arr: []ContactManifold = [m1]
+    matched := cache.warm_start_manifolds(&mut arr)
+    assert(matched == usize(4))
+    assert(approx(arr[0].points[0].normal_impulse, f32(1.0), f32(1.0e-5)))
+    assert(approx(arr[0].points[1].normal_impulse, f32(2.0), f32(1.0e-5)))
+    assert(approx(arr[0].points[2].normal_impulse, f32(3.0), f32(1.0e-5)))
+    assert(approx(arr[0].points[3].normal_impulse, f32(4.0), f32(1.0e-5)))
+    assert(approx(arr[0].points[2].tangent1_impulse, f32(0.5), f32(1.0e-5)))
+
+    // Swapped body order must also match via local-space proximity fallback!
+    mut m_swap := m1
+    m_swap.flip()
+    mut arr_s: []ContactManifold = [m_swap]
+    assert(cache.warm_start_manifolds(&mut arr_s) == usize(4))
+    assert(approx(arr_s[0].points[2].normal_impulse, f32(3.0), f32(1.0e-5)))
+
+    // (2) ContactIso1 fast-path parity vs general anisotropic 3D solver path (sphere with spin + friction).
+    dt := f32(1.0) / f32(60.0)
+    cfg := PhysicsConfig::default()
+    mut pos_a: []Vec3 = [Vec3::new(f32(-0.5), f32(0.0), f32(0.0)), Vec3::new(f32(0.49), f32(0.0), f32(0.0))]
+    mut rot_a: []Quat = [Quat::identity(), Quat::identity()]
+    mut lv_a: []Vec3 = [Vec3::new(f32(2.0), f32(1.5), f32(-0.5)), Vec3::new(f32(-1.0), f32(-0.5), f32(1.0))]
+    mut av_a: []Vec3 = [Vec3::new(f32(0.0), f32(0.0), f32(3.0)), Vec3::new(f32(0.0), f32(2.0), f32(-1.0))]
+    im: []f32 = [f32(1.0), f32(0.5)]
+    ii_iso: []Mat3 = [sphere_inv_inertia(f32(1.0), f32(0.5)), sphere_inv_inertia(f32(0.5), f32(0.5))]
+    // Slightly perturb off-diag tolerance by 1e-3 so Tier B general path is taken.
+    mut ii_gen: []Mat3 = [ii_iso[0], ii_iso[1]]
+    ii_gen[0].c0.x = ii_gen[0].c0.x + f32(1.0e-3)
+    bt: []u8 = [BODY_DYNAMIC, BODY_DYNAMIC]
+    sl: []u8 = [u8(0), u8(0)]
+
+    mut mc_iso := ContactManifold::empty()
+    mc_iso.body_a = BodyId::new(u32(0), u32(1))
+    mc_iso.body_b = BodyId::new(u32(1), u32(1))
+    mc_iso.collider_a = ColliderId::new(u32(0), u32(1))
+    mc_iso.collider_b = ColliderId::new(u32(1), u32(1))
+    mc_iso.set_normal(Vec3::unit_x())
+    mc_iso.friction = f32(0.6)
+    mc_iso.restitution = f32(0.5)
+    mc_iso.push_point(ContactPoint::new(
+        Vec3::new(f32(0.0), f32(0.0), f32(0.0)),
+        Vec3::new(f32(-0.01), f32(0.0), f32(0.0)),
+        Vec3::new(f32(0.5), f32(0.0), f32(0.0)),
+        Vec3::new(f32(-0.5), f32(0.0), f32(0.0)),
+        Vec3::unit_x(),
+        f32(0.01),
+        u32(7),
+        ))
+    mut ms_iso: []ContactManifold = [mc_iso]
+    mut ms_gen: []ContactManifold = [mc_iso]
+    mut pos_b: []Vec3 = [pos_a[0], pos_a[1]]
+    mut rot_b: []Quat = [rot_a[0], rot_a[1]]
+    mut lv_b: []Vec3 = [lv_a[0], lv_a[1]]
+    mut av_b: []Vec3 = [av_a[0], av_a[1]]
+    mut j_iso := JointStore::new()
+    mut j_gen := JointStore::new()
+    mut c_iso := ManifoldCache::new()
+    mut c_gen := ManifoldCache::new()
+    mut s_iso := ConstraintSolver::new()
+    mut s_gen := ConstraintSolver::new()
+    s_iso.solve_step(&mut ms_iso, &mut j_iso, &mut c_iso, &mut pos_a, &mut rot_a, &mut lv_a, &mut av_a, &im, &ii_iso, &bt, &sl, &cfg, dt)
+    s_gen.solve_step(&mut ms_gen, &mut j_gen, &mut c_gen, &mut pos_b, &mut rot_b, &mut lv_b, &mut av_b, &im, &ii_gen, &bt, &sl, &cfg, dt)
+    assert(s_iso.iso_contact_count() == usize(1))
+    assert(s_gen.iso_contact_count() == usize(0))
+    assert(lv_a[0].approx_eq(lv_b[0], f32(2.0e-3)))
+    assert(lv_a[1].approx_eq(lv_b[1], f32(2.0e-3)))
+    assert(av_a[0].approx_eq(av_b[0], f32(5.0e-3)))
+    assert(av_a[1].approx_eq(av_b[1], f32(5.0e-3)))
+}
+
+// ---- 14. Phase 4 SoA4 lane padding, mixed 1-pt/multi-pt buckets, spec skip, and crest ----
+
+@test fn solver_soa4_padding_mixed_buckets_and_crest() {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+
+    // Body 0: static floor; 1..5: spheres (5 -> 1 full quad + 1 tail-padded quad);
+    // 6..7: isotropic boxes (1-pt & 4-pt); 8..9: anisotropic boxes (1-pt & 4-pt).
+    n_bodies := usize(10)
+    mut pos: []Vec3 = [Vec3::zero()]
+    mut rot: []Quat = [Quat::identity()]
+    mut lv: []Vec3 = [Vec3::zero()]
+    mut av: []Vec3 = [Vec3::zero()]
+    mut im: []f32 = [f32(0.0)]
+    mut ii: []Mat3 = [Mat3::zero()]
+    mut bt: []u8 = [BODY_STATIC]
+    mut sl: []u8 = [u8(0)]
+    mut k := usize(1)
+    while k < n_bodies {
+        pos.push(Vec3::new(f32(k) * f32(3.0), f32(0.5), f32(0.0)))
+        rot.push(Quat::identity())
+        lv.push(Vec3::zero())
+        av.push(Vec3::zero())
+        im.push(f32(1.0))
+        if k <= usize(7) {
+            ii.push(sphere_inv_inertia(f32(1.0), f32(0.5)))
+        } else {
+            mut m_ani := Mat3::zero()
+            m_ani.c0.x = f32(1.5)
+            m_ani.c1.y = f32(3.0)
+            m_ani.c2.z = f32(6.0)
+            ii.push(m_ani)
+        }
+        bt.push(BODY_DYNAMIC)
+        sl.push(u8(0))
+        k = k + usize(1)
+    }
+    // Sphere 1: high-speed elastic bounce (triggers iso4_crest); Sphere 2: speculative gap.
+    lv[1] = Vec3::new(f32(0.0), f32(-6.0), f32(0.0))
+    lv[2] = Vec3::new(f32(0.0), f32(-2.0), f32(0.0))
+    lv[3] = Vec3::new(f32(0.0), f32(-0.2), f32(0.0))
+    lv[4] = Vec3::new(f32(0.0), f32(-0.2), f32(0.0))
+    lv[5] = Vec3::new(f32(0.0), f32(-0.2), f32(0.0))
+    // Boxes 6..9: resting + slight descent.
+    lv[6] = Vec3::new(f32(0.0), f32(-0.5), f32(0.0))
+    lv[7] = Vec3::new(f32(0.0), f32(-0.5), f32(0.0))
+    lv[8] = Vec3::new(f32(0.0), f32(-0.5), f32(0.0))
+    lv[9] = Vec3::new(f32(0.0), f32(-0.5), f32(0.0))
+
+    // 5 sphere manifolds on static body 0 (1 bouncing, 1 speculative, 3 resting).
+    mut ms: []ContactManifold = [
+        make_floor_contact(u32(0), u32(1), Vec3::new(f32(3.0), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.005), f32(0.5), f32(0.8), u32(1)),
+        make_floor_contact(u32(0), u32(2), Vec3::new(f32(6.0), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(-0.25), f32(0.5), f32(0.0), u32(2)),
+        make_floor_contact(u32(0), u32(3), Vec3::new(f32(9.0), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.005), f32(0.5), f32(0.0), u32(3)),
+        make_floor_contact(u32(0), u32(4), Vec3::new(f32(12.0), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.005), f32(0.5), f32(0.0), u32(4)),
+        make_floor_contact(u32(0), u32(5), Vec3::new(f32(15.0), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.005), f32(0.5), f32(0.0), u32(5)),
+    ]
+    // Isotropic Box4: 1-pt non-radial (offset r) + 4-pt face manifold.
+    ms.push(make_floor_contact(u32(0), u32(6), Vec3::new(f32(18.2), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(6)))
+    ms.push(make_box_pair_manifold(u32(0), u32(7), Vec3::new(f32(21.0), f32(-0.5), f32(0.0)), Quat::identity(), pos[7], Quat::identity(), f32(0.5), f32(0.5)))
+    // Anisotropic Aniso4: 1-pt + 4-pt face manifold.
+    ms.push(make_floor_contact(u32(0), u32(8), Vec3::new(f32(24.2), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(8)))
+    ms.push(make_box_pair_manifold(u32(0), u32(9), Vec3::new(f32(27.0), f32(-0.5), f32(0.0)), Quat::identity(), pos[9], Quat::identity(), f32(0.5), f32(0.5)))
+
+    mut js := JointStore::new()
+    mut cache := ManifoldCache::new()
+    mut solver := ConstraintSolver::new()
+    solver.prepare_contacts_warm(&mut ms, &mut cache, &pos, &rot, &lv, &av, &im, &ii, &bt, &cfg, dt)
+    assert(solver.iso_contact_count() == usize(5))
+    assert(solver.contact_constraint_count() == usize(9))
+    assert(solver.contact_point_count() == usize(15))
+    solver.warm_start(&mut lv, &mut av, &im, &ii, &bt)
+    solver.solve_velocities(&mut lv, &mut av, cfg.velocity_iters)
+    solver.relax_velocities(&mut lv, &mut av, cfg.relax_iters)
+    solver.apply_restitution(&mut lv, &mut av)
+    solver.store_impulses(&mut ms, &mut js, &mut cache)
+
+    // Elastic sphere bounced upward; speculative sphere kept free-fall speed; resting spheres stopped.
+    assert(lv[1].y > f32(4.0))
+    assert(approx(lv[2].y, f32(-2.0), f32(1.0e-4)))
+    assert(lv[3].y.abs() < f32(0.05) && lv[4].y.abs() < f32(0.05) && lv[5].y.abs() < f32(0.05))
+    // 1-pt off-center & 4-pt isotropic + anisotropic boxes supported cleanly (v_contact.y >= 0, off-center spins CCW).
+    assert((lv[6].y + av[6].z * f32(0.2)) >= f32(-0.05) && av[6].z > f32(0.1))
+    assert(lv[7].y >= f32(-0.05))
+    assert((lv[8].y + av[8].z * f32(0.2)) >= f32(-0.05) && av[8].z > f32(0.1))
+    assert(lv[9].y >= f32(-0.05))
+    assert(lv[0].length_sq() == f32(0.0) && av[0].length_sq() == f32(0.0))
+    mut i := usize(0)
+    while i < n_bodies {
+        assert(is_finite_vec3(lv[i]) && is_finite_vec3(av[i]))
+        i = i + usize(1)
+    }
+}
+
+// ---- 15. Fused prepare_contacts_warm parity & split 64B ManifoldCache lifecycle ----
+
+@test fn solver_fused_warm_and_split_cache_lifecycle() {
+    dt := f32(1.0) / f32(60.0)
+    mut cfg := PhysicsConfig::default()
+    cfg.sleep_enabled = false
+
+    // (1) Split 64B cache: grow() + 1-pt exact lookup_impulses (normal & swapped) + 1->4->1 multi reuse + prune_stale.
+    mut c := ManifoldCache::with_capacity(usize(4))
+    c.begin_step()
+    mut p1 := make_floor_contact(u32(1), u32(2), Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(11))
+    p1.points[0].normal_impulse = f32(3.5)
+    p1.points[0].tangent1_impulse = f32(0.75)
+    p1.points[0].tangent2_impulse = f32(-0.25)
+    c.upsert_manifold(&p1)
+    // Trigger grow() past 70% load with additional entries (including 4-pt multi-pt).
+    mut extra: u32 = u32(3)
+    while extra < u32(10) {
+        mut mx := make_floor_contact(u32(1), extra, Vec3::zero(), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), extra)
+        mx.points[0].normal_impulse = f32(extra)
+        c.upsert_manifold(&mx)
+        extra = extra + u32(1)
+    }
+    assert(c.capacity() >= usize(16))
+    (ok_n, jn_n, jt1_n, jt2_n) := c.lookup_impulses(u32(1), u32(2), u32(1), u32(2), u32(11))
+    assert(ok_n && approx(jn_n, f32(3.5), f32(1.0e-5)) && approx(jt1_n, f32(0.75), f32(1.0e-5)) && approx(jt2_n, f32(-0.25), f32(1.0e-5)))
+    (ok_s, jn_s, jt1_s, jt2_s) := c.lookup_impulses(u32(2), u32(1), u32(2), u32(1), u32(11))
+    assert(ok_s && approx(jn_s, f32(3.5), f32(1.0e-5)) && approx(jt1_s, f32(-0.75), f32(1.0e-5)) && approx(jt2_s, f32(0.25), f32(1.0e-5)))
+
+    // Transition (1,2) from 1-pt -> 4-pt -> 1-pt -> prune_stale.
+    mut m4 := make_box_pair_manifold(u32(1), u32(2), Vec3::new(f32(0.0), f32(-0.5), f32(0.0)), Quat::identity(), Vec3::new(f32(0.0), f32(0.5), f32(0.0)), Quat::identity(), f32(0.5), f32(0.5))
+    m4.points[0].feature_id = u32(201); m4.points[0].normal_impulse = f32(4.2)
+    m4.points[1].feature_id = u32(202); m4.points[1].normal_impulse = f32(1.1)
+    c.upsert_manifold(&m4)
+    (ok_m4, jn_m4, _, _) := c.lookup_impulses(u32(1), u32(2), u32(1), u32(2), u32(201))
+    assert(ok_m4 && approx(jn_m4, f32(4.2), f32(1.0e-5)))
+    p1.points[0].normal_impulse = f32(6.0)
+    c.upsert_manifold(&p1)
+    (ok_back, jn_back, _, _) := c.lookup_impulses(u32(1), u32(2), u32(1), u32(2), u32(11))
+    assert(ok_back && approx(jn_back, f32(6.0), f32(1.0e-5)))
+    // Re-promote another entry to multi-pt (reuses free_multi slot), then advance & prune stale.
+    mut m4b := make_box_pair_manifold(u32(1), u32(3), Vec3::new(f32(0.0), f32(-0.5), f32(0.0)), Quat::identity(), Vec3::new(f32(0.0), f32(0.5), f32(0.0)), Quat::identity(), f32(0.5), f32(0.5))
+    m4b.points[0].feature_id = u32(301); m4b.points[0].normal_impulse = f32(2.7)
+    c.upsert_manifold(&m4b)
+    mut step := u32(0)
+    while step < u32(10) { c.begin_step(); step = step + u32(1) }
+    removed := c.prune_stale(u32(5))
+    assert(removed == usize(8) && c.len() == usize(0))
+
+    // (2) Fused prepare_contacts_warm vs legacy warm_start_manifolds + prepare_contacts parity.
+    mut pos_f: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.0), f32(0.5), f32(0.0)), Vec3::new(f32(4.0), f32(0.5), f32(0.0))]
+    mut rot_f: []Quat = [Quat::identity(), Quat::identity(), Quat::identity()]
+    mut lv_f: []Vec3 = [Vec3::zero(), Vec3::new(f32(0.5), f32(-1.0), f32(0.0)), Vec3::new(f32(0.3), f32(-1.0), f32(0.0))]
+    mut av_f: []Vec3 = [Vec3::zero(), Vec3::zero(), Vec3::zero()]
+    mut pos_l: []Vec3 = [pos_f[0], pos_f[1], pos_f[2]]
+    mut rot_l: []Quat = [rot_f[0], rot_f[1], rot_f[2]]
+    mut lv_l: []Vec3 = [lv_f[0], lv_f[1], lv_f[2]]
+    mut av_l: []Vec3 = [av_f[0], av_f[1], av_f[2]]
+    im: []f32 = [f32(0.0), f32(1.0), f32(1.0)]
+    ii: []Mat3 = [Mat3::zero(), sphere_inv_inertia(f32(1.0), f32(0.5)), sphere_inv_inertia(f32(1.0), f32(0.5))]
+    bt: []u8 = [BODY_STATIC, BODY_DYNAMIC, BODY_DYNAMIC]
+    mut cf := ManifoldCache::new(); mut cl := ManifoldCache::new()
+    mut jf := JointStore::new(); mut jl := JointStore::new()
+    mut sf := ConstraintSolver::new(); mut slv := ConstraintSolver::new()
+
+    mut step_i := usize(0)
+    while step_i < usize(4) {
+        mut mf: []ContactManifold = [
+            make_floor_contact(u32(0), u32(1), Vec3::new(f32(0.0), f32(0.0), f32(0.0)), Vec3::unit_y(), f32(0.01), f32(0.5), f32(0.0), u32(71)),
+            make_box_pair_manifold(u32(0), u32(2), Vec3::new(f32(4.0), f32(-0.5), f32(0.0)), Quat::identity(), Vec3::new(f32(4.0), f32(0.5), f32(0.0)), Quat::identity(), f32(0.5), f32(0.5)),
+        ]
+        mut ml: []ContactManifold = [mf[0], mf[1]]
+        // Fused path.
+        sf.prepare_contacts_warm(&mut mf, &mut cf, &pos_f, &rot_f, &lv_f, &av_f, &im, &ii, &bt, &cfg, dt)
+        sf.warm_start(&mut lv_f, &mut av_f, &im, &ii, &bt)
+        sf.solve_velocities(&mut lv_f, &mut av_f, cfg.velocity_iters)
+        sf.relax_velocities(&mut lv_f, &mut av_f, cfg.relax_iters)
+        sf.apply_restitution(&mut lv_f, &mut av_f)
+        sf.store_impulses(&mut mf, &mut jf, &mut cf)
+        // Legacy path.
+        cl.begin_step()
+        _ := cl.warm_start_manifolds(&mut ml)
+        slv.prepare_contacts(&ml, &pos_l, &rot_l, &lv_l, &av_l, &im, &ii, &bt, &cfg, dt)
+        slv.warm_start(&mut lv_l, &mut av_l, &im, &ii, &bt)
+        slv.solve_velocities(&mut lv_l, &mut av_l, cfg.velocity_iters)
+        slv.relax_velocities(&mut lv_l, &mut av_l, cfg.relax_iters)
+        slv.apply_restitution(&mut lv_l, &mut av_l)
+        slv.store_impulses(&mut ml, &mut jl, &mut cl)
+        assert(lv_f[1].approx_eq(lv_l[1], f32(1.0e-4)))
+        assert(lv_f[2].approx_eq(lv_l[2], f32(1.0e-4)))
+        assert(av_f[1].approx_eq(av_l[1], f32(1.0e-4)))
+        assert(av_f[2].approx_eq(av_l[2], f32(1.0e-4)))
+        step_i = step_i + usize(1)
+    }
+}

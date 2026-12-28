@@ -1,0 +1,1010 @@
+// kraft shared types, handles, descriptors, contact manifolds, and configuration.
+// Coordinate convention: right-handed Y-up, meters/kg/seconds.
+// Contact normal convention: unit vector pointing from body A toward body B.
+//   - Separating B from A moves B along +normal and A along -normal.
+//   - penetration >= 0 when overlapping (world_a - world_b dot normal ~= penetration).
+// Plane convention: signed_distance(p) = dot(normal, p) - d (>= 0 is outside/above).
+// Capsule convention: local segment along Y axis from (0, -half_height, 0) to (0, +half_height, 0).
+capability unsafe
+
+import std.simd.F32x4
+import prick.geom.Aabb
+import prick.quat.Quat
+import prick.vec.Vec3
+
+pub const INVALID_INDEX: u32 = u32(0xFFFFFFFF)
+
+pub const BODY_STATIC: u8 = u8(0)
+pub const BODY_KINEMATIC: u8 = u8(1)
+pub const BODY_DYNAMIC: u8 = u8(2)
+
+pub const SHAPE_SPHERE: u8 = u8(0)
+pub const SHAPE_BOX: u8 = u8(1)
+pub const SHAPE_CAPSULE: u8 = u8(2)
+pub const SHAPE_PLANE: u8 = u8(3)
+pub const SHAPE_CONVEX_HULL: u8 = u8(4)
+
+pub const MANIFOLD_FLAG_IS_NEW: u32 = u32(1)
+pub const MANIFOLD_FLAG_IS_SENSOR: u32 = u32(2)
+pub const MANIFOLD_FLAG_SPECULATIVE: u32 = u32(4)
+
+pub const MAX_MANIFOLD_POINTS: usize = usize(4)
+
+// ---- Generational Handles (8B each, zero padding) ----
+
+@repr(C)
+pub struct BodyId {
+    index: u32,
+    gen: u32,
+}
+
+impl BodyId {
+    @inline(always)
+    @thread_safe
+    pub fn new(index: u32, gen: u32) -> Self { Self { index: index, gen: gen } }
+
+    @inline(always)
+    @thread_safe
+    pub fn invalid() -> Self { Self { index: INVALID_INDEX, gen: u32(0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn is_valid(&self) -> bool { self.index != INVALID_INDEX }
+
+    @inline(always)
+    @thread_safe
+    pub fn eq(&self, other: Self) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+@repr(C)
+pub struct ColliderId {
+    index: u32,
+    gen: u32,
+}
+
+impl ColliderId {
+    @inline(always)
+    @thread_safe
+    pub fn new(index: u32, gen: u32) -> Self { Self { index: index, gen: gen } }
+
+    @inline(always)
+    @thread_safe
+    pub fn invalid() -> Self { Self { index: INVALID_INDEX, gen: u32(0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn is_valid(&self) -> bool { self.index != INVALID_INDEX }
+
+    @inline(always)
+    @thread_safe
+    pub fn eq(&self, other: Self) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+@repr(C)
+pub struct JointId {
+    index: u32,
+    gen: u32,
+}
+
+impl JointId {
+    @inline(always)
+    @thread_safe
+    pub fn new(index: u32, gen: u32) -> Self { Self { index: index, gen: gen } }
+
+    @inline(always)
+    @thread_safe
+    pub fn invalid() -> Self { Self { index: INVALID_INDEX, gen: u32(0) } }
+
+    @inline(always)
+    @thread_safe
+    pub fn is_valid(&self) -> bool { self.index != INVALID_INDEX }
+
+    @inline(always)
+    @thread_safe
+    pub fn eq(&self, other: Self) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+// ---- Core Enums ----
+
+pub enum BodyType {
+    Static,
+    Kinematic,
+    Dynamic,
+}
+
+@inline(always)
+@thread_safe
+pub fn body_type_to_u8(bt: BodyType) -> u8 {
+    match bt {
+        .Static => BODY_STATIC,
+        .Kinematic => BODY_KINEMATIC,
+        .Dynamic => BODY_DYNAMIC,
+    }
+}
+
+@inline(always)
+@thread_safe
+pub fn body_type_from_u8(v: u8) -> BodyType {
+    if v == BODY_KINEMATIC { return .Kinematic }
+    if v == BODY_DYNAMIC { return .Dynamic }
+    .Static
+}
+
+pub enum ShapeKind {
+    Sphere,
+    Box,
+    Capsule,
+    Plane,
+    ConvexHull,
+}
+
+@inline(always)
+@thread_safe
+pub fn shape_kind_to_u8(k: ShapeKind) -> u8 {
+    match k {
+        .Sphere => SHAPE_SPHERE,
+        .Box => SHAPE_BOX,
+        .Capsule => SHAPE_CAPSULE,
+        .Plane => SHAPE_PLANE,
+        .ConvexHull => SHAPE_CONVEX_HULL,
+    }
+}
+
+@inline(always)
+@thread_safe
+pub fn shape_kind_from_u8(v: u8) -> ShapeKind {
+    if v == SHAPE_BOX { return .Box }
+    if v == SHAPE_CAPSULE { return .Capsule }
+    if v == SHAPE_PLANE { return .Plane }
+    if v == SHAPE_CONVEX_HULL { return .ConvexHull }
+    .Sphere
+}
+
+pub enum JointKind {
+    Distance,
+    BallSocket,
+    Hinge,
+}
+
+// ---- Rigid Transform & Basis Helpers ----
+
+@repr(C)
+pub struct Transform {
+    pos: Vec3,
+    rot: Quat,
+}
+
+impl Transform {
+    @inline(always)
+    @thread_safe
+    pub fn new(pos: Vec3, rot: Quat) -> Self { Self { pos: pos, rot: rot } }
+
+    @inline(always)
+    @thread_safe
+    pub fn identity() -> Self { Self { pos: Vec3::zero(), rot: Quat::identity() } }
+
+    @inline(always)
+    @thread_safe
+    pub fn transform_point(&self, local: Vec3) -> Vec3 {
+        self.rot.rotate_vec3(local).add(self.pos)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn transform_dir(&self, local: Vec3) -> Vec3 {
+        self.rot.rotate_vec3(local)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn inverse_transform_point(&self, world: Vec3) -> Vec3 {
+        self.rot.conjugate().rotate_vec3(world.sub(self.pos))
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn inverse_transform_dir(&self, world: Vec3) -> Vec3 {
+        self.rot.conjugate().rotate_vec3(world)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn mul(&self, local: Transform) -> Transform {
+        Transform {
+            pos: self.rot.rotate_vec3(local.pos).add(self.pos),
+            rot: self.rot.mul(local.rot).normalize(),
+        }
+    }
+}
+
+// Deterministic orthonormal tangent basis from unit normal (Erin Catto Box2D method).
+@inline(always)
+@thread_safe
+pub fn compute_tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+    // 1 / sqrt(3) ~= 0.57735027
+    t1 := if n.x.abs() >= f32(0.57735027) {
+        Vec3::new(n.y, -n.x, f32(0.0)).normalize_or_zero()
+    } else {
+        Vec3::new(f32(0.0), n.z, -n.y).normalize_or_zero()
+    }
+    t2 := n.cross(t1)
+    (t1, t2)
+}
+
+@inline(always)
+@thread_safe
+pub fn is_finite_f32(x: f32) -> bool {
+    x == x && x.abs() < f32(3.4e38)
+}
+
+@inline(always)
+@thread_safe
+pub fn is_finite_vec3(v: Vec3) -> bool {
+    is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z)
+}
+
+// ---- Shape & Material ----
+
+@repr(C)
+pub struct Shape {
+    kind: ShapeKind,
+    radius: f32,
+    half_height: f32,
+    half_extents: Vec3,
+    normal: Vec3,
+    plane_d: f32,
+    hull_index: u32,
+}
+
+impl Shape {
+    @inline(always)
+    @thread_safe
+    pub fn sphere(radius: f32) -> Self {
+        Self {
+            kind: .Sphere,
+            radius: radius,
+            half_height: f32(0.0),
+            half_extents: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            plane_d: f32(0.0),
+            hull_index: INVALID_INDEX,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn box_shape(hx: f32, hy: f32, hz: f32) -> Self {
+        Self {
+            kind: .Box,
+            radius: f32(0.0),
+            half_height: f32(0.0),
+            half_extents: Vec3::new(hx, hy, hz),
+            normal: Vec3::unit_y(),
+            plane_d: f32(0.0),
+            hull_index: INVALID_INDEX,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn box_vec3(half_extents: Vec3) -> Self {
+        Shape::box_shape(half_extents.x, half_extents.y, half_extents.z)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn capsule(radius: f32, half_height: f32) -> Self {
+        Self {
+            kind: .Capsule,
+            radius: radius,
+            half_height: half_height,
+            half_extents: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            plane_d: f32(0.0),
+            hull_index: INVALID_INDEX,
+        }
+    }
+
+    // Plane signed distance: dot(normal, p) - d (>= 0 is above/outside).
+    @inline(always)
+    @thread_safe
+    pub fn plane(normal: Vec3, d: f32) -> Self {
+        n := normal.normalize_or_zero()
+        unit_n := if n.length_sq() > f32(0.0) { n } else { Vec3::unit_y() }
+        Self {
+            kind: .Plane,
+            radius: f32(0.0),
+            half_height: f32(0.0),
+            half_extents: Vec3::zero(),
+            normal: unit_n,
+            plane_d: d,
+            hull_index: INVALID_INDEX,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn convex_hull(hull_index: u32) -> Self {
+        Self {
+            kind: .ConvexHull,
+            radius: f32(0.0),
+            half_height: f32(0.0),
+            half_extents: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            plane_d: f32(0.0),
+            hull_index: hull_index,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn kind_u8(&self) -> u8 { shape_kind_to_u8(self.kind) }
+
+    // Tight world-space AABB for Sphere, Box, Capsule (and large sentinel AABB for Plane).
+    // Uses flat scalar quaternion-to-abs-basis math to avoid out-of-line SIMD/get overhead.
+    @inline(always)
+    @thread_safe
+    pub fn compute_aabb(&self, pos: Vec3, rot: Quat) -> Aabb {
+        k := self.kind_u8()
+        if k == SHAPE_SPHERE {
+            r := self.radius
+            return Aabb::from_vec3(
+                Vec3::new(pos.x - r, pos.y - r, pos.z - r),
+                Vec3::new(pos.x + r, pos.y + r, pos.z + r),
+            )
+        }
+        if k == SHAPE_BOX {
+            hx := self.half_extents.x
+            hy := self.half_extents.y
+            hz := self.half_extents.z
+            mut ex := hx; mut ey := hy; mut ez := hz
+            unsafe {
+                buf: [F32x4; 1] = [rot.to_f32x4()]
+                fp := buf.as_ptr().cast<f32>()
+                qx := fp.read(); qy := fp.add(usize(1)).read(); qz := fp.add(usize(2)).read()
+                if qx.to_u32_bits().bit_or(qy.to_u32_bits()).bit_or(qz.to_u32_bits()).bit_and(u32(0x7FFFFFFF)) != u32(0) {
+                    qw := fp.add(usize(3)).read()
+                    x2 := qx + qx; y2 := qy + qy; z2 := qz + qz
+                    xx := qx * x2; yy := qy * y2; zz := qz * z2
+                    xy := qx * y2; xz := qx * z2; yz := qy * z2
+                    wx := qw * x2; wy := qw * y2; wz := qw * z2
+                    one := f32(1.0)
+                    ex = (one - (yy + zz)).abs() * hx + (xy - wz).abs() * hy + (xz + wy).abs() * hz
+                    ey = (xy + wz).abs() * hx + (one - (xx + zz)).abs() * hy + (yz - wx).abs() * hz
+                    ez = (xz - wy).abs() * hx + (yz + wx).abs() * hy + (one - (xx + yy)).abs() * hz
+                }
+            }
+            return Aabb::from_vec3(
+                Vec3::new(pos.x - ex, pos.y - ey, pos.z - ez),
+                Vec3::new(pos.x + ex, pos.y + ey, pos.z + ez),
+            )
+        }
+        if k == SHAPE_CAPSULE {
+            hh := self.half_height
+            r := self.radius
+            mut ex := r; mut ey := hh + r; mut ez := r
+            unsafe {
+                buf: [F32x4; 1] = [rot.to_f32x4()]
+                fp := buf.as_ptr().cast<f32>()
+                qx := fp.read(); qy := fp.add(usize(1)).read(); qz := fp.add(usize(2)).read()
+                if qx.to_u32_bits().bit_or(qy.to_u32_bits()).bit_or(qz.to_u32_bits()).bit_and(u32(0x7FFFFFFF)) != u32(0) {
+                    qw := fp.add(usize(3)).read()
+                    x2 := qx + qx; z2 := qz + qz
+                    ax := (qx * qy * f32(2.0) - qw * z2).abs()
+                    ay := (f32(1.0) - (qx * x2 + qz * z2)).abs()
+                    az := (qy * z2 + qw * x2).abs()
+                    ex = ax * hh + r
+                    ey = ay * hh + r
+                    ez = az * hh + r
+                }
+            }
+            return Aabb::from_vec3(
+                Vec3::new(pos.x - ex, pos.y - ey, pos.z - ez),
+                Vec3::new(pos.x + ex, pos.y + ey, pos.z + ez),
+            )
+        }
+        if k == SHAPE_PLANE {
+            big := Vec3::splat(f32(1.0e5))
+            return Aabb::from_vec3(pos.sub(big), pos.add(big))
+        }
+        // ConvexHull fallback sentinel; world/convex computes tight hull AABB from vertex table.
+        one := Vec3::one()
+        Aabb::from_vec3(pos.sub(one), pos.add(one))
+    }
+}
+
+@repr(C)
+pub struct Material {
+    friction: f32,
+    restitution: f32,
+    density: f32,
+}
+
+impl Material {
+    @inline(always)
+    @thread_safe
+    pub fn new(friction: f32, restitution: f32, density: f32) -> Self {
+        Self { friction: friction, restitution: restitution, density: density }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn default() -> Self {
+        Self { friction: f32(0.5), restitution: f32(0.0), density: f32(1.0) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn combine_friction(a: f32, b: f32) -> f32 {
+        prod := a * b
+        if prod <= f32(0.0) { f32(0.0) } else { prod.sqrt() }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn combine_restitution(a: f32, b: f32) -> f32 {
+        a.max(b)
+    }
+}
+
+// ---- Descriptors ----
+
+@repr(C)
+pub struct BodyDesc {
+    body_type: BodyType,
+    position: Vec3,
+    rotation: Quat,
+    linear_velocity: Vec3,
+    angular_velocity: Vec3,
+    linear_damping: f32,
+    angular_damping: f32,
+    gravity_scale: f32,
+    mass_override: f32,
+    allow_sleep: bool,
+    start_sleeping: bool,
+}
+
+impl BodyDesc {
+    @inline(always)
+    @thread_safe
+    pub fn dynamic(position: Vec3) -> Self {
+        Self {
+            body_type: .Dynamic,
+            position: position,
+            rotation: Quat::identity(),
+            linear_velocity: Vec3::zero(),
+            angular_velocity: Vec3::zero(),
+            linear_damping: f32(0.05),
+            angular_damping: f32(0.05),
+            gravity_scale: f32(1.0),
+            mass_override: f32(0.0),
+            allow_sleep: true,
+            start_sleeping: false,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn static_body(position: Vec3) -> Self {
+        Self {
+            body_type: .Static,
+            position: position,
+            rotation: Quat::identity(),
+            linear_velocity: Vec3::zero(),
+            angular_velocity: Vec3::zero(),
+            linear_damping: f32(0.0),
+            angular_damping: f32(0.0),
+            gravity_scale: f32(0.0),
+            mass_override: f32(0.0),
+            allow_sleep: false,
+            start_sleeping: false,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn kinematic(position: Vec3) -> Self {
+        Self {
+            body_type: .Kinematic,
+            position: position,
+            rotation: Quat::identity(),
+            linear_velocity: Vec3::zero(),
+            angular_velocity: Vec3::zero(),
+            linear_damping: f32(0.0),
+            angular_damping: f32(0.0),
+            gravity_scale: f32(0.0),
+            mass_override: f32(0.0),
+            allow_sleep: false,
+            start_sleeping: false,
+        }
+    }
+}
+
+@repr(C)
+pub struct ColliderDesc {
+    shape: Shape,
+    material: Material,
+    local_pos: Vec3,
+    local_rot: Quat,
+    collision_group: u32,
+    collision_mask: u32,
+    is_sensor: bool,
+}
+
+impl ColliderDesc {
+    @inline(always)
+    @thread_safe
+    pub fn new(shape: Shape) -> Self {
+        Self {
+            shape: shape,
+            material: Material::default(),
+            local_pos: Vec3::zero(),
+            local_rot: Quat::identity(),
+            collision_group: u32(1),
+            collision_mask: u32(0xFFFFFFFF),
+            is_sensor: false,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn with_material(shape: Shape, material: Material) -> Self {
+        Self {
+            shape: shape,
+            material: material,
+            local_pos: Vec3::zero(),
+            local_rot: Quat::identity(),
+            collision_group: u32(1),
+            collision_mask: u32(0xFFFFFFFF),
+            is_sensor: false,
+        }
+    }
+}
+
+@repr(C)
+pub struct JointDesc {
+    kind: JointKind,
+    body_a: BodyId,
+    body_b: BodyId,
+    local_anchor_a: Vec3,
+    local_anchor_b: Vec3,
+    local_axis_a: Vec3,
+    local_axis_b: Vec3,
+    length: f32,
+    min_length: f32,
+    max_length: f32,
+    hertz: f32,
+    damping_ratio: f32,
+    lower_angle: f32,
+    upper_angle: f32,
+    motor_speed: f32,
+    max_motor_torque: f32,
+    enable_limit: bool,
+    enable_motor: bool,
+    collide_connected: bool,
+}
+
+impl JointDesc {
+    @inline(always)
+    @thread_safe
+    pub fn distance(body_a: BodyId, body_b: BodyId, anchor_a: Vec3, anchor_b: Vec3, length: f32) -> Self {
+        Self {
+            kind: .Distance,
+            body_a: body_a,
+            body_b: body_b,
+            local_anchor_a: anchor_a,
+            local_anchor_b: anchor_b,
+            local_axis_a: Vec3::unit_y(),
+            local_axis_b: Vec3::unit_y(),
+            length: length,
+            min_length: f32(-1.0),
+            max_length: f32(-1.0),
+            hertz: f32(0.0),
+            damping_ratio: f32(0.0),
+            lower_angle: f32(0.0),
+            upper_angle: f32(0.0),
+            motor_speed: f32(0.0),
+            max_motor_torque: f32(0.0),
+            enable_limit: false,
+            enable_motor: false,
+            collide_connected: false,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn ball_socket(body_a: BodyId, body_b: BodyId, anchor_a: Vec3, anchor_b: Vec3) -> Self {
+        Self {
+            kind: .BallSocket,
+            body_a: body_a,
+            body_b: body_b,
+            local_anchor_a: anchor_a,
+            local_anchor_b: anchor_b,
+            local_axis_a: Vec3::unit_y(),
+            local_axis_b: Vec3::unit_y(),
+            length: f32(0.0),
+            min_length: f32(-1.0),
+            max_length: f32(-1.0),
+            hertz: f32(0.0),
+            damping_ratio: f32(0.0),
+            lower_angle: f32(0.0),
+            upper_angle: f32(0.0),
+            motor_speed: f32(0.0),
+            max_motor_torque: f32(0.0),
+            enable_limit: false,
+            enable_motor: false,
+            collide_connected: false,
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn hinge(
+        body_a: BodyId,
+        body_b: BodyId,
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+        axis_a: Vec3,
+        axis_b: Vec3,
+    ) -> Self {
+        na := axis_a.normalize_or_zero()
+        nb := axis_b.normalize_or_zero()
+        ua := if na.length_sq() > f32(0.0) { na } else { Vec3::unit_y() }
+        ub := if nb.length_sq() > f32(0.0) { nb } else { Vec3::unit_y() }
+        Self {
+            kind: .Hinge,
+            body_a: body_a,
+            body_b: body_b,
+            local_anchor_a: anchor_a,
+            local_anchor_b: anchor_b,
+            local_axis_a: ua,
+            local_axis_b: ub,
+            length: f32(0.0),
+            min_length: f32(-1.0),
+            max_length: f32(-1.0),
+            hertz: f32(0.0),
+            damping_ratio: f32(0.0),
+            lower_angle: f32(0.0),
+            upper_angle: f32(0.0),
+            motor_speed: f32(0.0),
+            max_motor_torque: f32(0.0),
+            enable_limit: false,
+            enable_motor: false,
+            collide_connected: false,
+        }
+    }
+}
+
+// ---- Contact Points & Manifolds (zero-alloc fixed 4-point storage) ----
+
+@repr(C)
+pub struct ContactPoint {
+    local_a: Vec3,
+    local_b: Vec3,
+    world_a: Vec3,
+    world_b: Vec3,
+    normal: Vec3,
+    penetration: f32,
+    feature_id: u32,
+    normal_impulse: f32,
+    tangent1_impulse: f32,
+    tangent2_impulse: f32,
+}
+
+impl ContactPoint {
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self {
+        Self {
+            local_a: Vec3::zero(),
+            local_b: Vec3::zero(),
+            world_a: Vec3::zero(),
+            world_b: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            penetration: f32(0.0),
+            feature_id: u32(0),
+            normal_impulse: f32(0.0),
+            tangent1_impulse: f32(0.0),
+            tangent2_impulse: f32(0.0),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn new(
+        world_a: Vec3,
+        world_b: Vec3,
+        local_a: Vec3,
+        local_b: Vec3,
+        normal: Vec3,
+        penetration: f32,
+        feature_id: u32,
+    ) -> Self {
+        Self {
+            local_a: local_a,
+            local_b: local_b,
+            world_a: world_a,
+            world_b: world_b,
+            normal: normal,
+            penetration: penetration,
+            feature_id: feature_id,
+            normal_impulse: f32(0.0),
+            tangent1_impulse: f32(0.0),
+            tangent2_impulse: f32(0.0),
+        }
+    }
+}
+
+@repr(C)
+pub struct ContactManifold {
+    body_a: BodyId,
+    body_b: BodyId,
+    collider_a: ColliderId,
+    collider_b: ColliderId,
+    normal: Vec3,
+    tangent1: Vec3,
+    tangent2: Vec3,
+    points: [ContactPoint; 4],
+    count: u32,
+    friction: f32,
+    restitution: f32,
+    flags: u32,
+}
+
+impl ContactManifold {
+    @inline(always)
+    @thread_safe
+    pub fn empty() -> Self {
+        z := ContactPoint::zero()
+        Self {
+            body_a: BodyId::invalid(),
+            body_b: BodyId::invalid(),
+            collider_a: ColliderId::invalid(),
+            collider_b: ColliderId::invalid(),
+            normal: Vec3::unit_y(),
+            tangent1: Vec3::unit_x(),
+            tangent2: Vec3::unit_z(),
+            points: [z, z, z, z],
+            count: u32(0),
+            friction: f32(0.5),
+            restitution: f32(0.0),
+            flags: u32(0),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn set_normal(&mut self, n: Vec3) {
+        self.normal = n
+        (t1, t2) := compute_tangent_basis(n)
+        self.tangent1 = t1
+        self.tangent2 = t2
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn push_point(&mut self, p: ContactPoint) {
+        idx := usize(self.count)
+        if idx < MAX_MANIFOLD_POINTS {
+            self.points[idx] = p
+            self.count = self.count + u32(1)
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn flip(&mut self) {
+        tmp_b := self.body_a
+        self.body_a = self.body_b
+        self.body_b = tmp_b
+        tmp_c := self.collider_a
+        self.collider_a = self.collider_b
+        self.collider_b = tmp_c
+        nn := self.normal.neg()
+        self.set_normal(nn)
+        n := usize(self.count)
+        for i in 0..n {
+            p := self.points[i]
+            self.points[i] = ContactPoint {
+                local_a: p.local_b,
+                local_b: p.local_a,
+                world_a: p.world_b,
+                world_b: p.world_a,
+                normal: p.normal.neg(),
+                penetration: p.penetration,
+                feature_id: p.feature_id,
+                normal_impulse: p.normal_impulse,
+                tangent1_impulse: -p.tangent1_impulse,
+                tangent2_impulse: -p.tangent2_impulse,
+            }
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn is_new(&self) -> bool {
+        self.flags.bit_and(MANIFOLD_FLAG_IS_NEW) != u32(0)
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn is_sensor(&self) -> bool {
+        self.flags.bit_and(MANIFOLD_FLAG_IS_SENSOR) != u32(0)
+    }
+}
+
+// ---- Broadphase & Query Results ----
+
+@repr(C)
+pub struct BroadphasePair {
+    a: u32,
+    b: u32,
+}
+
+impl BroadphasePair {
+    @inline(always)
+    @thread_safe
+    pub fn canonical(x: u32, y: u32) -> Self {
+        if x <= y { Self { a: x, b: y } } else { Self { a: y, b: x } }
+    }
+}
+
+@repr(C)
+pub struct RaycastHit {
+    hit: bool,
+    t: f32,
+    point: Vec3,
+    normal: Vec3,
+    body_id: BodyId,
+    collider_id: ColliderId,
+}
+
+impl RaycastHit {
+    @inline(always)
+    @thread_safe
+    pub fn miss() -> Self {
+        Self {
+            hit: false,
+            t: f32(0.0),
+            point: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            body_id: BodyId::invalid(),
+            collider_id: ColliderId::invalid(),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn new(t: f32, point: Vec3, normal: Vec3) -> Self {
+        Self {
+            hit: true,
+            t: t,
+            point: point,
+            normal: normal,
+            body_id: BodyId::invalid(),
+            collider_id: ColliderId::invalid(),
+        }
+    }
+}
+
+@repr(C)
+pub struct ShapeCastHit {
+    hit: bool,
+    t: f32,
+    point: Vec3,
+    normal: Vec3,
+    body_id: BodyId,
+    collider_id: ColliderId,
+}
+
+impl ShapeCastHit {
+    @inline(always)
+    @thread_safe
+    pub fn miss() -> Self {
+        Self {
+            hit: false,
+            t: f32(0.0),
+            point: Vec3::zero(),
+            normal: Vec3::unit_y(),
+            body_id: BodyId::invalid(),
+            collider_id: ColliderId::invalid(),
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn new(t: f32, point: Vec3, normal: Vec3) -> Self {
+        Self {
+            hit: true,
+            t: t,
+            point: point,
+            normal: normal,
+            body_id: BodyId::invalid(),
+            collider_id: ColliderId::invalid(),
+        }
+    }
+}
+
+// ---- Physics Configuration & Stats ----
+
+@repr(C)
+pub struct PhysicsConfig {
+    gravity: Vec3,
+    substeps: u32,
+    velocity_iters: u32,
+    relax_iters: u32,
+    warm_start: bool,
+    sleep_enabled: bool,
+    sleep_linear_threshold: f32,
+    sleep_angular_threshold: f32,
+    sleep_time_threshold: f32,
+    slop: f32,
+    contact_hertz: f32,
+    contact_damping_ratio: f32,
+    restitution_threshold: f32,
+    speculative_distance: f32,
+    broadphase_margin: f32,
+    max_linear_speed: f32,
+    max_angular_speed: f32,
+}
+
+impl PhysicsConfig {
+    @inline(always)
+    @thread_safe
+    pub fn default() -> Self {
+        Self {
+            gravity: Vec3::new(f32(0.0), f32(-9.81), f32(0.0)),
+            substeps: u32(1),
+            velocity_iters: u32(8),
+            relax_iters: u32(2),
+            warm_start: true,
+            sleep_enabled: true,
+            sleep_linear_threshold: f32(0.05),
+            sleep_angular_threshold: f32(0.05),
+            sleep_time_threshold: f32(0.5),
+            slop: f32(0.005),
+            contact_hertz: f32(30.0),
+            contact_damping_ratio: f32(10.0),
+            restitution_threshold: f32(1.0),
+            speculative_distance: f32(0.02),
+            broadphase_margin: f32(0.08),
+            max_linear_speed: f32(400.0),
+            max_angular_speed: f32(50.0),
+        }
+    }
+}
+
+@repr(C)
+pub struct StepStats {
+    body_count: u32,
+    awake_count: u32,
+    island_count: u32,
+    broadphase_pairs: u32,
+    active_manifolds: u32,
+    contact_points: u32,
+    joint_count: u32,
+    sleep_transitions: u32,
+}
+
+impl StepStats {
+    @inline(always)
+    @thread_safe
+    pub fn zero() -> Self {
+        Self {
+            body_count: u32(0),
+            awake_count: u32(0),
+            island_count: u32(0),
+            broadphase_pairs: u32(0),
+            active_manifolds: u32(0),
+            contact_points: u32(0),
+            joint_count: u32(0),
+            sleep_transitions: u32(0),
+        }
+    }
+}

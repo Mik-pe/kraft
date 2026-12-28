@@ -1,0 +1,2407 @@
+// kraft PhysicsWorld: unified 3D rigid body simulation world.
+// Integrates BodyStore (SoA + 4-wide SIMD), dual-tree Broadphase (32B BVH),
+// analytic narrowphase (9 shape pairs), ConvexHullStore (GJK/EPA/queries),
+// ManifoldCache, JointStore, IslandBuilder, and TGS Soft ConstraintSolver.
+capability unsafe
+
+import std.simd.{ F32x4, U8x16 }
+import prick.geom.Aabb
+import prick.mat.Mat3
+import prick.quat.Quat
+import prick.vec.Vec3
+import .body.{ BodyStore, combine_mass_inertia, compute_shape_mass_inertia, parallel_axis_inertia }
+import .broadphase.{
+    Broadphase,
+    F_MAX_X,
+    F_MAX_Y,
+    F_MAX_Z,
+    F_MIN_X,
+    F_MIN_Y,
+    F_MIN_Z,
+    META_IDX_MASK,
+    META_LEAF,
+    NODE_NULL,
+    QBVH_CHILD,
+    QBVH_MAX_X,
+    QBVH_MAX_Y,
+    QBVH_MAX_Z,
+    QBVH_META,
+    QBVH_MIN_X,
+    QBVH_MIN_Y,
+    QBVH_MIN_Z,
+    RayIter,
+    W_C1_OR_USER,
+    W_META,
+}
+import .convex.{
+    ConvexHullStore,
+    collide_convex_shape,
+    raycast_box_t,
+    raycast_capsule_t,
+    raycast_shape,
+    raycast_sphere_t,
+    sphere_cast_shape,
+}
+import .narrowphase.collide_shapes
+import .solver.{ ConstraintSolver, IslandBuilder, JointStore, ManifoldCache }
+import .types.{
+    BODY_DYNAMIC,
+    BODY_STATIC,
+    BodyDesc,
+    BodyId,
+    ColliderDesc,
+    ColliderId,
+    ContactManifold,
+    ContactPoint,
+    INVALID_INDEX,
+    JointDesc,
+    JointId,
+    MANIFOLD_FLAG_IS_SENSOR,
+    MANIFOLD_FLAG_SPECULATIVE,
+    Material,
+    PhysicsConfig,
+    RaycastHit,
+    SHAPE_BOX,
+    SHAPE_CAPSULE,
+    SHAPE_CONVEX_HULL,
+    SHAPE_PLANE,
+    SHAPE_SPHERE,
+    Shape,
+    ShapeCastHit,
+    StepStats,
+    Transform,
+    compute_tangent_basis,
+    is_finite_f32,
+    is_finite_vec3,
+}
+
+const CACHE_PRUNE_INTERVAL: u32 = u32(32)
+const CACHE_MAX_AGE: u32 = u32(4)
+const JOINT_POS_ITERS: u32 = u32(4)
+const QUERY_STACK_CAP: usize = usize(256)
+
+const QBVH_LEAF_TAG: u32 = u32(0x8000_0000)
+const FEAT_SPHERE_PLANE_WORLD: u32 = u32(0x1200_0000)
+
+// Check whether a local collider offset is identity (zero translation & identity rotation).
+@inline(always)
+@thread_safe
+fn is_identity_offset(local_pos: Vec3, local_rot: Quat) -> bool {
+    local_pos.x == f32(0.0) && local_pos.y == f32(0.0) && local_pos.z == f32(0.0) &&
+        local_rot.x() == f32(0.0) && local_rot.y() == f32(0.0) && local_rot.z() == f32(0.0) &&
+        local_rot.w().abs() >= f32(0.999999)
+}
+
+@inline(always)
+@thread_safe
+fn next_gen(g: u32) -> u32 {
+    ng := g.wrapping_add(u32(1))
+    if ng == u32(0) { u32(1) } else { ng }
+}
+
+// Compute tight world-space AABB for any collider shape (including ConvexHull).
+@inline(always)
+@thread_safe
+fn compute_collider_aabb(
+    shape: &Shape,
+    pos: Vec3,
+    rot: Quat,
+    hulls: &ConvexHullStore,
+) -> Aabb {
+    k := shape.kind_u8()
+    if k == SHAPE_SPHERE {
+        r := shape.radius
+        return Aabb::from_vec3(
+            Vec3::new(pos.x - r, pos.y - r, pos.z - r),
+            Vec3::new(pos.x + r, pos.y + r, pos.z + r),
+        )
+    }
+    if k == SHAPE_CONVEX_HULL {
+        xf := Transform::new(pos, rot)
+        return hulls.world_aabb(shape.hull_index, &xf)
+    }
+    shape.compute_aabb(pos, rot)
+}
+
+// Fast flat-scalar conjugate quaternion rotation (raw [F32x4; 1] read avoids q.to_array()'s 62 insns).
+@inline(always)
+@thread_safe
+fn quat_rotate_conj_scalar(q: Quat, vx: f32, vy: f32, vz: f32) -> Vec3 {
+    unsafe {
+        buf: [F32x4; 1] = [q.to_f32x4()]
+        fp := buf.as_ptr().cast<f32>()
+        qx := fp.read()
+        qy := fp.add(usize(1)).read()
+        qz := fp.add(usize(2)).read()
+        // Identity fast path (zero mul/add when q = (0,0,0,±1)).
+        if qx.to_u32_bits().bit_or(qy.to_u32_bits()).bit_or(qz.to_u32_bits()).bit_and(u32(0x7FFFFFFF)) == u32(0) {
+            return Vec3::new(vx, vy, vz)
+        }
+        qw := fp.add(usize(3)).read()
+        nqx := -qx; nqy := -qy; nqz := -qz
+        tx := (nqy * vz - nqz * vy) * f32(2.0)
+        ty := (nqz * vx - nqx * vz) * f32(2.0)
+        tz := (nqx * vy - nqy * vx) * f32(2.0)
+        Vec3::new(
+            vx + qw * tx + (nqy * tz - nqz * ty),
+            vy + qw * ty + (nqz * tx - nqx * tz),
+            vz + qw * tz + (nqx * ty - nqy * tx),
+        )
+    }
+}
+
+// Fast branch-minimal f32 min/max (avoids Dunder 2.8.0's 14-instr scalar .min/.max expansion).
+@inline(always)
+@thread_safe
+fn fmin_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+@thread_safe
+fn fmax_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+// Fast flat-scalar Hearn-Baker raycast for Sphere/Box/Capsule (zero Transform alloc/get spills).
+@inline(always)
+@thread_safe
+fn raycast_sphere_fast(
+    cx: f32, cy: f32, cz: f32, r: f32,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> (bool, f32, f32, f32, f32) {
+    if r < f32(0.0) { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    ocx := ox - cx; ocy := oy - cy; ocz := oz - cz
+    r2 := r * r
+    oc2 := ocx * ocx + ocy * ocy + ocz * ocz
+    if oc2 <= r2 {
+        inv_l := if oc2 > f32(1.0e-12) { f32(1.0) / oc2.sqrt() } else { f32(0.0) }
+        if inv_l > f32(0.0) {
+            return (true, f32(0.0), ocx * inv_l, ocy * inv_l, ocz * inv_l)
+        }
+        return (true, f32(0.0), -dx, -dy, -dz)
+    }
+    b := ocx * dx + ocy * dy + ocz * dz
+    if b >= f32(0.0) { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    px := ocx - dx * b; py := ocy - dy * b; pz := ocz - dz * b
+    disc := r2 - (px * px + py * py + pz * pz)
+    if disc < f32(0.0) { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    t := -b - disc.sqrt()
+    if t < f32(0.0) || t > max_dist { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    inv_r := if r > f32(1.0e-8) { f32(1.0) / r } else { f32(0.0) }
+    (true, t, (ocx + dx * t) * inv_r, (ocy + dy * t) * inv_r, (ocz + dz * t) * inv_r)
+}
+
+@inline(always)
+@thread_safe
+fn raycast_box_local_fast(
+    hx: f32, hy: f32, hz: f32,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> (bool, f32, f32, f32, f32) {
+    mut tmin := f32(0.0)
+    mut tmax := max_dist
+    mut hit_axis := -1
+    mut hit_sign := f32(1.0)
+
+    if dx.abs() <= f32(1.0e-8) {
+        if ox < -hx || ox > hx { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    } else {
+        inv := f32(1.0) / dx
+        mut t1 := (-hx - ox) * inv
+        mut t2 := (hx - ox) * inv
+        mut s := f32(-1.0)
+        if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp; s = f32(1.0) }
+        if t1 > tmin { tmin = t1; hit_axis = 0; hit_sign = s }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    }
+    if dy.abs() <= f32(1.0e-8) {
+        if oy < -hy || oy > hy { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    } else {
+        inv := f32(1.0) / dy
+        mut t1 := (-hy - oy) * inv
+        mut t2 := (hy - oy) * inv
+        mut s := f32(-1.0)
+        if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp; s = f32(1.0) }
+        if t1 > tmin { tmin = t1; hit_axis = 1; hit_sign = s }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    }
+    if dz.abs() <= f32(1.0e-8) {
+        if oz < -hz || oz > hz { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    } else {
+        inv := f32(1.0) / dz
+        mut t1 := (-hz - oz) * inv
+        mut t2 := (hz - oz) * inv
+        mut s := f32(-1.0)
+        if t1 > t2 { tmp := t1; t1 = t2; t2 = tmp; s = f32(1.0) }
+        if t1 > tmin { tmin = t1; hit_axis = 2; hit_sign = s }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    }
+    if tmin > max_dist || tmax < f32(0.0) { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    if hit_axis < 0 {
+        dxp := (hx - ox).abs(); dxn := (hx + ox).abs()
+        dyp := (hy - oy).abs(); dyn := (hy + oy).abs()
+        dzp := (hz - oz).abs(); dzn := (hz + oz).abs()
+        mut mn := dxp; hit_axis = 0; hit_sign = f32(1.0)
+        if dxn < mn { mn = dxn; hit_axis = 0; hit_sign = f32(-1.0) }
+        if dyp < mn { mn = dyp; hit_axis = 1; hit_sign = f32(1.0) }
+        if dyn < mn { mn = dyn; hit_axis = 1; hit_sign = f32(-1.0) }
+        if dzp < mn { mn = dzp; hit_axis = 2; hit_sign = f32(1.0) }
+        if dzn < mn { hit_axis = 2; hit_sign = f32(-1.0) }
+        tmin = f32(0.0)
+    }
+    if hit_axis == 0 { return (true, tmin, hit_sign, f32(0.0), f32(0.0)) }
+    if hit_axis == 1 { return (true, tmin, f32(0.0), hit_sign, f32(0.0)) }
+    (true, tmin, f32(0.0), f32(0.0), hit_sign)
+}
+
+@inline(always)
+@thread_safe
+fn raycast_capsule_local_fast(
+    r: f32, hh: f32,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    max_dist: f32,
+) -> (bool, f32, f32, f32, f32) {
+    if r < f32(0.0) { return (false, f32(0.0), f32(0.0), f32(1.0), f32(0.0)) }
+    r2 := r * r
+    cy := fmax_f(-hh, fmin_f(hh, oy))
+    ivy := oy - cy
+    iv2 := ox * ox + ivy * ivy + oz * oz
+    if iv2 <= r2 {
+        if iv2 > f32(1.0e-12) {
+            inv := f32(1.0) / iv2.sqrt()
+            return (true, f32(0.0), ox * inv, ivy * inv, oz * inv)
+        }
+        return (true, f32(0.0), -dx, -dy, -dz)
+    }
+
+    mut best_hit := false
+    mut best_t := max_dist
+    mut bnx := f32(0.0); mut bny := f32(1.0); mut bnz := f32(0.0)
+    inv_r := if r > f32(1.0e-8) { f32(1.0) / r } else { f32(0.0) }
+
+    // Infinite cylinder x^2 + z^2 = r^2 with Hearn-Baker shifted-origin discriminant.
+    a := dx * dx + dz * dz
+    if a > f32(1.0e-12) {
+        inv_a := f32(1.0) / a
+        b := ox * dx + oz * dz
+        t_proj := -b * inv_a
+        px := ox + t_proj * dx
+        pz := oz + t_proj * dz
+        disc_r := r2 - (px * px + pz * pz)
+        if disc_r >= f32(0.0) {
+            t := t_proj - (disc_r * inv_a).sqrt()
+            if t >= f32(0.0) && t <= best_t {
+                hy := oy + t * dy
+                if hy >= -hh && hy <= hh {
+                    best_hit = true
+                    best_t = t
+                    bnx = (ox + t * dx) * inv_r
+                    bny = f32(0.0)
+                    bnz = (oz + t * dz) * inv_r
+                }
+            }
+        }
+    }
+
+    // Top hemisphere cap (0, +hh, 0).
+    ty0 := oy - hh
+    bt := ox * dx + ty0 * dy + oz * dz
+    if bt < f32(0.0) {
+        px := ox - dx * bt; py := ty0 - dy * bt; pz := oz - dz * bt
+        disc := r2 - (px * px + py * py + pz * pz)
+        if disc >= f32(0.0) {
+            t := -bt - disc.sqrt()
+            if t >= f32(0.0) && t < best_t {
+                best_hit = true
+                best_t = t
+                bnx = (ox + dx * t) * inv_r
+                bny = (ty0 + dy * t) * inv_r
+                bnz = (oz + dz * t) * inv_r
+            }
+        }
+    }
+
+    // Bottom hemisphere cap (0, -hh, 0).
+    by0 := oy + hh
+    bb := ox * dx + by0 * dy + oz * dz
+    if bb < f32(0.0) {
+        px := ox - dx * bb; py := by0 - dy * bb; pz := oz - dz * bb
+        disc := r2 - (px * px + py * py + pz * pz)
+        if disc >= f32(0.0) {
+            t := -bb - disc.sqrt()
+            if t >= f32(0.0) && t < best_t {
+                best_hit = true
+                best_t = t
+                bnx = (ox + dx * t) * inv_r
+                bny = (by0 + dy * t) * inv_r
+                bnz = (oz + dz * t) * inv_r
+            }
+        }
+    }
+    (best_hit, best_t, bnx, bny, bnz)
+}
+
+@inline(always)
+@thread_safe
+fn quat_rotate_scalar_v(q: Quat, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+    qa := q.to_array()
+    qx := qa[0]; qy := qa[1]; qz := qa[2]; qw := qa[3]
+    tx := (qy * vz - qz * vy) * f32(2.0)
+    ty := (qz * vx - qx * vz) * f32(2.0)
+    tz := (qx * vy - qy * vx) * f32(2.0)
+    (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+}
+
+@inline(always)
+@thread_safe
+fn quat_rotate_conj_tuple(q: Quat, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+    unsafe {
+        buf: [F32x4; 1] = [q.to_f32x4()]
+        fp := buf.as_ptr().cast<f32>()
+        qx := fp.read()
+        qy := fp.add(usize(1)).read()
+        qz := fp.add(usize(2)).read()
+        if qx.to_u32_bits().bit_or(qy.to_u32_bits()).bit_or(qz.to_u32_bits()).bit_and(u32(0x7FFFFFFF)) == u32(0) {
+            return (vx, vy, vz)
+        }
+        qw := fp.add(usize(3)).read()
+        nqx := -qx; nqy := -qy; nqz := -qz
+        tx := (nqy * vz - nqz * vy) * f32(2.0)
+        ty := (nqz * vx - nqx * vz) * f32(2.0)
+        tz := (nqx * vy - nqy * vx) * f32(2.0)
+        (
+            vx + qw * tx + (nqy * tz - nqz * ty),
+            vy + qw * ty + (nqz * tx - nqx * tz),
+            vz + qw * tz + (nqx * ty - nqy * tx),
+        )
+    }
+}
+
+// Compute sphere-vs-AABB overlap test for world overlap queries.
+@inline(always)
+@thread_safe
+fn sphere_overlaps_shape_aabb(center: Vec3, radius: f32, aabb: &Aabb) -> bool {
+    qx := center.x.max(aabb.min.x()).min(aabb.max.x())
+    qy := center.y.max(aabb.min.y()).min(aabb.max.y())
+    qz := center.z.max(aabb.min.z()).min(aabb.max.z())
+    dx := center.x - qx
+    dy := center.y - qy
+    dz := center.z - qz
+    dx * dx + dy * dy + dz * dz <= radius * radius
+}
+
+// ---- Flat SoA Collider Storage ----
+
+pub struct PhysicsWorld {
+    config: PhysicsConfig,
+    bodies: BodyStore,
+    broadphase: Broadphase,
+    hulls: ConvexHullStore,
+    cache: ManifoldCache,
+    islands: IslandBuilder,
+    joints: JointStore,
+    solver: ConstraintSolver,
+
+    // Per-body auxiliary arrays (indexed by BodyStore slot).
+    prev_pos: []Vec3,
+    body_mass_override: []f32,
+    body_first_collider: []u32,
+
+    // Flat SoA collider arrays (indexed by ColliderId.index).
+    col_body_slot: []u32,
+    col_body_gen: []u32,
+    col_next: []u32,
+    col_shape: []Shape,
+    col_material: []Material,
+    col_local_pos: []Vec3,
+    col_local_rot: []Quat,
+    col_has_offset: []u8,
+    col_group: []u32,
+    col_mask: []u32,
+    col_is_sensor: []u8,
+    col_is_plane: []u8,
+    col_proxy_id: []u32,
+    col_gen: []u32,
+    col_alive: []u8,
+    col_free_list: []u32,
+    col_live_count: u32,
+
+    // Infinite planes are kept outside the BVH so they never inflate tree bounds.
+    plane_colliders: []u32,
+
+    // Pre-allocated step scratch buffers (zero per-step heap alloc in steady state).
+    manifolds: []ContactManifold,
+    manifold_count: usize,
+    step_index: u32,
+    last_stats: StepStats,
+
+    // Conservative fast-path flags (cleared only on empty world; safe if conservatively true).
+    has_any_offset: bool,
+    has_any_sensor: bool,
+    has_any_custom_filter: bool,
+    has_any_convex: bool,
+    has_any_sleeping: bool,
+}
+
+impl PhysicsWorld {
+    pub fn new() -> Self {
+        PhysicsWorld::with_config(PhysicsConfig::default())
+    }
+
+    pub fn with_config(config: PhysicsConfig) -> Self {
+        Self {
+            config: config,
+            bodies: BodyStore::new(),
+            broadphase: Broadphase::new(config.broadphase_margin),
+            hulls: ConvexHullStore::new(),
+            cache: ManifoldCache::new(),
+            islands: IslandBuilder::new(),
+            joints: JointStore::new(),
+            solver: ConstraintSolver::new(),
+
+            prev_pos: [],
+            body_mass_override: [],
+            body_first_collider: [],
+
+            col_body_slot: [],
+            col_body_gen: [],
+            col_next: [],
+            col_shape: [],
+            col_material: [],
+            col_local_pos: [],
+            col_local_rot: [],
+            col_has_offset: [],
+            col_group: [],
+            col_mask: [],
+            col_is_sensor: [],
+            col_is_plane: [],
+            col_proxy_id: [],
+            col_gen: [],
+            col_alive: [],
+            col_free_list: [],
+            col_live_count: u32(0),
+
+            plane_colliders: [],
+
+            manifolds: [],
+            manifold_count: usize(0),
+            step_index: u32(0),
+            last_stats: StepStats::zero(),
+
+            has_any_offset: false,
+            has_any_sensor: false,
+            has_any_custom_filter: false,
+            has_any_convex: false,
+            has_any_sleeping: false,
+        }
+    }
+
+    pub fn config(&self) -> PhysicsConfig { self.config }
+
+    pub fn set_config(&mut self, config: PhysicsConfig) {
+        self.config = config
+        self.broadphase.set_margin(config.broadphase_margin)
+    }
+
+    pub fn body_count(&self) -> u32 { self.bodies.alive_count() }
+
+    pub fn collider_count(&self) -> u32 { self.col_live_count }
+
+    pub fn joint_count(&self) -> usize { self.joints.live_count() }
+
+    pub fn last_stats(&self) -> StepStats { self.last_stats }
+
+    pub fn optimize_broadphase(&mut self) {
+        self.broadphase.optimize_static()
+        self.broadphase.optimize_dynamic()
+    }
+
+    // ---- Convex Hull Helpers ----
+
+    pub fn add_hull(&mut self, verts: &[]Vec3, face_indices: &[]u32, face_sizes: &[]u32) -> u32 {
+        self.hulls.add_hull(verts, face_indices, face_sizes)
+    }
+
+    pub fn add_box_hull(&mut self, half_extents: Vec3) -> u32 {
+        self.hulls.hull_from_box(half_extents)
+    }
+
+    pub fn add_hull_from_points(&mut self, points: &[]Vec3) -> u32 {
+        self.hulls.hull_from_points(points)
+    }
+
+    // ---- Body Management ----
+
+    pub fn create_body(&mut self, desc: &BodyDesc) -> BodyId {
+        id := self.bodies.create(desc)
+        slot := usize(id.index)
+        while usize(self.prev_pos.len) <= slot {
+            self.prev_pos.push(Vec3::zero())
+            self.body_mass_override.push(f32(0.0))
+            self.body_first_collider.push(INVALID_INDEX)
+        }
+        self.prev_pos[slot] = self.bodies.pos[slot]
+        self.body_mass_override[slot] = desc.mass_override
+        self.body_first_collider[slot] = INVALID_INDEX
+        if desc.start_sleeping { self.has_any_sleeping = true }
+        id
+    }
+
+    pub fn is_body_alive(&self, id: BodyId) -> bool { self.bodies.is_alive(id) }
+
+    pub fn is_body_sleeping(&self, id: BodyId) -> bool {
+        if !self.bodies.is_alive(id) { return false }
+        self.bodies.sleeping[usize(id.index)] != u8(0)
+    }
+
+    pub fn get_body_pos(&self, id: BodyId) -> Vec3 {
+        if !self.bodies.is_alive(id) { return Vec3::zero() }
+        self.bodies.pos[usize(id.index)]
+    }
+
+    pub fn get_body_rot(&self, id: BodyId) -> Quat {
+        if !self.bodies.is_alive(id) { return Quat::identity() }
+        self.bodies.rot[usize(id.index)]
+    }
+
+    pub fn get_body_lin_vel(&self, id: BodyId) -> Vec3 {
+        if !self.bodies.is_alive(id) { return Vec3::zero() }
+        self.bodies.lin_vel[usize(id.index)]
+    }
+
+    pub fn get_body_ang_vel(&self, id: BodyId) -> Vec3 {
+        if !self.bodies.is_alive(id) { return Vec3::zero() }
+        self.bodies.ang_vel[usize(id.index)]
+    }
+
+    pub fn get_body_transform(&self, id: BodyId) -> Transform {
+        self.bodies.get_transform(id)
+    }
+
+    fn sync_body_proxy_active(&mut self, body_slot: usize, active: bool) {
+        mut ci := self.body_first_collider[body_slot]
+        while ci != INVALID_INDEX {
+            cidx := usize(ci)
+            pid := self.col_proxy_id[cidx]
+            if pid != INVALID_INDEX {
+                self.broadphase.set_active(pid, active)
+            }
+            ci = self.col_next[cidx]
+        }
+    }
+
+    fn sync_body_proxies_pose(&mut self, body_slot: usize, disp: Vec3) {
+        bp := self.bodies.pos[body_slot]
+        br := self.bodies.rot[body_slot]
+        mut ci := self.body_first_collider[body_slot]
+        while ci != INVALID_INDEX {
+            cidx := usize(ci)
+            pid := self.col_proxy_id[cidx]
+            if pid != INVALID_INDEX {
+                if self.col_has_offset[cidx] == u8(0) {
+                    aabb := compute_collider_aabb(&self.col_shape[cidx], bp, br, &self.hulls)
+                    _ := self.broadphase.update(pid, aabb, disp)
+                } else {
+                    wp := br.rotate_vec3(self.col_local_pos[cidx]).add(bp)
+                    wr := br.mul(self.col_local_rot[cidx]).normalize()
+                    aabb := compute_collider_aabb(&self.col_shape[cidx], wp, wr, &self.hulls)
+                    _ := self.broadphase.update(pid, aabb, disp)
+                }
+            }
+            ci = self.col_next[cidx]
+        }
+    }
+
+    pub fn wake_body(&mut self, id: BodyId) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.wake_body(id)
+        self.sync_body_proxy_active(usize(id.index), true)
+    }
+
+    pub fn sleep_body(&mut self, id: BodyId) {
+        if !self.bodies.is_alive(id) { return }
+        slot := usize(id.index)
+        if self.bodies.body_type[slot] != BODY_DYNAMIC { return }
+        self.bodies.sleep_body(id)
+        self.sync_body_proxy_active(slot, false)
+        self.has_any_sleeping = true
+    }
+
+    pub fn set_body_pose(&mut self, id: BodyId, pos: Vec3, rot: Quat) {
+        if !self.bodies.is_alive(id) { return }
+        slot := usize(id.index)
+        old_pos := self.bodies.pos[slot]
+        self.bodies.set_pose(id, pos, rot)
+        new_pos := self.bodies.pos[slot]
+        self.prev_pos[slot] = new_pos
+        self.sync_body_proxies_pose(slot, new_pos.sub(old_pos))
+        if self.bodies.body_type[slot] == BODY_DYNAMIC {
+            self.sync_body_proxy_active(slot, true)
+        }
+    }
+
+    pub fn set_body_velocity(&mut self, id: BodyId, lin_vel: Vec3, ang_vel: Vec3) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.set_velocity(id, lin_vel, ang_vel)
+        slot := usize(id.index)
+        if self.bodies.body_type[slot] == BODY_DYNAMIC && self.bodies.sleeping[slot] == u8(0) {
+            self.sync_body_proxy_active(slot, true)
+        }
+    }
+
+    pub fn add_force(&mut self, id: BodyId, f: Vec3) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.add_force(id, f)
+        self.sync_body_proxy_active(usize(id.index), self.bodies.sleeping[usize(id.index)] == u8(0))
+    }
+
+    pub fn add_force_at_point(&mut self, id: BodyId, f: Vec3, world_point: Vec3) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.add_force_at_point(id, f, world_point)
+        self.sync_body_proxy_active(usize(id.index), self.bodies.sleeping[usize(id.index)] == u8(0))
+    }
+
+    pub fn add_torque(&mut self, id: BodyId, t: Vec3) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.add_torque(id, t)
+        self.sync_body_proxy_active(usize(id.index), self.bodies.sleeping[usize(id.index)] == u8(0))
+    }
+
+    pub fn apply_impulse(&mut self, id: BodyId, impulse: Vec3) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.apply_impulse(id, impulse)
+        self.sync_body_proxy_active(usize(id.index), self.bodies.sleeping[usize(id.index)] == u8(0))
+    }
+
+    pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec3, world_point: Vec3) {
+        if !self.bodies.is_alive(id) { return }
+        self.bodies.apply_impulse_at_point(id, impulse, world_point)
+        self.sync_body_proxy_active(usize(id.index), self.bodies.sleeping[usize(id.index)] == u8(0))
+    }
+
+    pub fn remove_body(&mut self, id: BodyId) -> bool {
+        if !self.bodies.is_alive(id) { return false }
+        slot := usize(id.index)
+
+        // Remove all colliders attached to this body.
+        mut ci := self.body_first_collider[slot]
+        while ci != INVALID_INDEX {
+            cidx := usize(ci)
+            nxt := self.col_next[cidx]
+            self.release_collider_slot(cidx)
+            ci = nxt
+        }
+        self.body_first_collider[slot] = INVALID_INDEX
+
+        // Remove all live joints referencing this body.
+        j_cap := usize(self.joints.alive.len)
+        mut ji := usize(0)
+        while ji < j_cap {
+            if self.joints.alive[ji] != u8(0) {
+                d := self.joints.descs[ji]
+                if d.body_a.eq(id) || d.body_b.eq(id) {
+                    _ := self.joints.remove(JointId::new(u32(ji), self.joints.gen[ji]))
+                }
+            }
+            ji = ji + usize(1)
+        }
+
+        self.bodies.remove(id)
+    }
+
+    // ---- Collider Management ----
+
+    pub fn is_collider_alive(&self, id: ColliderId) -> bool {
+        if !id.is_valid() { return false }
+        idx := usize(id.index)
+        idx < usize(self.col_alive.len) && self.col_alive[idx] != u8(0) &&
+            self.col_gen[idx] == id.gen
+    }
+
+    fn release_collider_slot(&mut self, idx: usize) {
+        if self.col_alive[idx] == u8(0) { return }
+        pid := self.col_proxy_id[idx]
+        if pid != INVALID_INDEX {
+            self.broadphase.remove(pid)
+            self.col_proxy_id[idx] = INVALID_INDEX
+        }
+        if self.col_is_plane[idx] != u8(0) {
+            plen := usize(self.plane_colliders.len)
+            mut k := usize(0)
+            while k < plen {
+                if self.plane_colliders[k] == u32(idx) {
+                    last := plen - usize(1)
+                    self.plane_colliders[k] = self.plane_colliders[last]
+                    _ := self.plane_colliders.pop()
+                    break
+                }
+                k = k + usize(1)
+            }
+        }
+        self.col_alive[idx] = u8(0)
+        self.col_gen[idx] = next_gen(self.col_gen[idx])
+        self.col_next[idx] = INVALID_INDEX
+        self.col_free_list.push(u32(idx))
+        self.col_live_count = self.col_live_count - u32(1)
+    }
+
+    fn recompute_body_mass_props(&mut self, body_slot: usize) {
+        if self.bodies.body_type[body_slot] != BODY_DYNAMIC { return }
+        bid := BodyId::new(u32(body_slot), self.bodies.gen[body_slot])
+
+        // Accumulate mass and inertia tensor about combined COM (zero heap alloc).
+        mut shapes_count := usize(0)
+        mut total_mass := f32(0.0)
+        mut total_com := Vec3::zero()
+        mut total_inertia := Mat3::zero()
+        mut first_i := Vec3::zero()
+
+        mut ci := self.body_first_collider[body_slot]
+        while ci != INVALID_INDEX {
+            cidx := usize(ci)
+            if self.col_is_sensor[cidx] == u8(0) && self.col_is_plane[cidx] == u8(0) {
+                sh := &self.col_shape[cidx]
+                dens := self.col_material[cidx].density
+                (m, idiag) := if sh.kind_u8() == SHAPE_CONVEX_HULL {
+                    (hm, _com, hi) := self.hulls.compute_mass_props_scaled(sh.hull_index, dens)
+                    (hm, hi)
+                } else {
+                    compute_shape_mass_inertia(sh, dens)
+                }
+                if m > f32(0.0) {
+                    lpos := self.col_local_pos[cidx]
+                    lrot := self.col_local_rot[cidx]
+                    if shapes_count == usize(0) {
+                        total_mass = m
+                        total_com = lpos
+                        first_i = idiag
+                        total_inertia = parallel_axis_inertia(idiag, m, Vec3::zero(), lrot)
+                    } else {
+                        (nm, ncom, niner) := combine_mass_inertia(
+                            total_mass, total_com, &total_inertia, m, lpos, lrot, idiag,
+                        )
+                        total_mass = nm
+                        total_com = ncom
+                        total_inertia = niner
+                    }
+                    shapes_count = shapes_count + usize(1)
+                }
+            }
+            ci = self.col_next[cidx]
+        }
+
+        if shapes_count == usize(0) { return }
+
+        mut final_mass := total_mass
+        mut final_i := if shapes_count == usize(1) && total_com.length_sq() == f32(0.0) {
+            first_i
+        } else {
+            // Parallel-axis shift from combined COM back to body origin for diagonal approx.
+            r2 := total_com.length_sq()
+            Vec3::new(
+                total_inertia.c0.x + total_mass * (r2 - total_com.x * total_com.x),
+                total_inertia.c1.y + total_mass * (r2 - total_com.y * total_com.y),
+                total_inertia.c2.z + total_mass * (r2 - total_com.z * total_com.z),
+            )
+        }
+
+        ov := self.body_mass_override[body_slot]
+        if ov > f32(0.0) && final_mass > f32(0.0) {
+            scale := ov / final_mass
+            final_mass = ov
+            final_i = final_i.scale(scale)
+        }
+        self.bodies.set_mass_inertia(bid, final_mass, final_i)
+    }
+
+    pub fn add_collider(&mut self, body_id: BodyId, desc: &ColliderDesc) -> ColliderId {
+        if !self.bodies.is_alive(body_id) { return ColliderId::invalid() }
+        bslot := usize(body_id.index)
+        mut idx := usize(0)
+        mut g := u32(1)
+        if self.col_free_list.len > 0 {
+            idx = usize(self.col_free_list.pop())
+            g = self.col_gen[idx]
+        } else {
+            idx = usize(self.col_alive.len)
+            self.col_body_slot.push(u32(0))
+            self.col_body_gen.push(u32(0))
+            self.col_next.push(INVALID_INDEX)
+            self.col_shape.push(Shape::sphere(f32(0.5)))
+            self.col_material.push(Material::default())
+            self.col_local_pos.push(Vec3::zero())
+            self.col_local_rot.push(Quat::identity())
+            self.col_has_offset.push(u8(0))
+            self.col_group.push(u32(1))
+            self.col_mask.push(u32(0xFFFFFFFF))
+            self.col_is_sensor.push(u8(0))
+            self.col_is_plane.push(u8(0))
+            self.col_proxy_id.push(INVALID_INDEX)
+            self.col_gen.push(u32(1))
+            self.col_alive.push(u8(0))
+        }
+
+        local_rot_n := desc.local_rot.normalize()
+        has_off := if is_identity_offset(desc.local_pos, local_rot_n) { u8(0) } else { u8(1) }
+        is_pl := if desc.shape.kind_u8() == SHAPE_PLANE { u8(1) } else { u8(0) }
+        if has_off != u8(0) { self.has_any_offset = true }
+        if desc.is_sensor { self.has_any_sensor = true }
+        if desc.collision_group != u32(1) || desc.collision_mask != u32(0xFFFFFFFF) {
+            self.has_any_custom_filter = true
+        }
+        if desc.shape.kind_u8() == SHAPE_CONVEX_HULL { self.has_any_convex = true }
+
+        self.col_body_slot[idx] = body_id.index
+        self.col_body_gen[idx] = body_id.gen
+        self.col_next[idx] = self.body_first_collider[bslot]
+        self.body_first_collider[bslot] = u32(idx)
+        self.col_shape[idx] = desc.shape
+        self.col_material[idx] = desc.material
+        self.col_local_pos[idx] = desc.local_pos
+        self.col_local_rot[idx] = local_rot_n
+        self.col_has_offset[idx] = has_off
+        self.col_group[idx] = desc.collision_group
+        self.col_mask[idx] = desc.collision_mask
+        self.col_is_sensor[idx] = if desc.is_sensor { u8(1) } else { u8(0) }
+        self.col_is_plane[idx] = is_pl
+        self.col_alive[idx] = u8(1)
+        self.col_gen[idx] = g
+        self.col_live_count = self.col_live_count + u32(1)
+
+        if is_pl != u8(0) {
+            self.col_proxy_id[idx] = INVALID_INDEX
+            self.plane_colliders.push(u32(idx))
+        } else {
+            bp := self.bodies.pos[bslot]
+            br := self.bodies.rot[bslot]
+            aabb := if has_off == u8(0) {
+                compute_collider_aabb(&desc.shape, bp, br, &self.hulls)
+            } else {
+                wp := br.rotate_vec3(desc.local_pos).add(bp)
+                wr := br.mul(local_rot_n).normalize()
+                compute_collider_aabb(&desc.shape, wp, wr, &self.hulls)
+            }
+            is_stat := self.bodies.body_type[bslot] == BODY_STATIC
+            pid := self.broadphase.insert(u32(idx), aabb, is_stat)
+            self.col_proxy_id[idx] = pid
+            if !is_stat && self.bodies.sleeping[bslot] != u8(0) {
+                self.broadphase.set_active(pid, false)
+            }
+        }
+
+        if self.bodies.body_type[bslot] == BODY_DYNAMIC && !desc.is_sensor && is_pl == u8(0) {
+            self.recompute_body_mass_props(bslot)
+        }
+
+        ColliderId::new(u32(idx), g)
+    }
+
+    pub fn remove_collider(&mut self, id: ColliderId) -> bool {
+        if !self.is_collider_alive(id) { return false }
+        idx := usize(id.index)
+        bslot := usize(self.col_body_slot[idx])
+
+        // Unlink from body's singly-linked collider list.
+        if bslot < usize(self.body_first_collider.len) {
+            mut prev := INVALID_INDEX
+            mut cur := self.body_first_collider[bslot]
+            while cur != INVALID_INDEX {
+                if cur == u32(idx) {
+                    nxt := self.col_next[idx]
+                    if prev == INVALID_INDEX {
+                        self.body_first_collider[bslot] = nxt
+                    } else {
+                        self.col_next[usize(prev)] = nxt
+                    }
+                    break
+                }
+                prev = cur
+                cur = self.col_next[usize(cur)]
+            }
+        }
+
+        self.release_collider_slot(idx)
+        if bslot < usize(self.bodies.alive.len) && self.bodies.alive[bslot] != u8(0) {
+            self.recompute_body_mass_props(bslot)
+        }
+        true
+    }
+
+    // ---- Joint Management ----
+
+    pub fn create_joint(&mut self, desc: &JointDesc) -> JointId {
+        if !self.bodies.is_alive(desc.body_a) || !self.bodies.is_alive(desc.body_b) {
+            return JointId::invalid()
+        }
+        if desc.body_a.eq(desc.body_b) {
+            return JointId::invalid()
+        }
+        mut d := * desc
+        match d.kind {
+            .Distance => {
+                if d.length < f32(0.0) {
+                    xfa := self.bodies.get_transform(d.body_a)
+                    xfb := self.bodies.get_transform(d.body_b)
+                    wa := xfa.transform_point(d.local_anchor_a)
+                    wb := xfb.transform_point(d.local_anchor_b)
+                    d.length = wb.sub(wa).length()
+                }
+            },
+            .BallSocket => {},
+            .Hinge => {},
+        }
+        self.wake_body(d.body_a)
+        self.wake_body(d.body_b)
+        self.joints.create(&d)
+    }
+
+    pub fn remove_joint(&mut self, id: JointId) -> bool {
+        self.joints.remove(id)
+    }
+
+    // ---- Internal Helpers ----
+
+    @inline(always)
+    fn collider_world_transform(&self, cidx: usize) -> Transform {
+        bslot := usize(self.col_body_slot[cidx])
+        bp := self.bodies.pos[bslot]
+        br := self.bodies.rot[bslot]
+        if self.col_has_offset[cidx] == u8(0) {
+            return Transform::new(bp, br)
+        }
+        Transform::new(
+            br.rotate_vec3(self.col_local_pos[cidx]).add(bp),
+            br.mul(self.col_local_rot[cidx]).normalize(),
+        )
+    }
+
+    fn pair_blocked_by_joint(&self, bi_a: u32, bi_b: u32) -> bool {
+        j_cap := usize(self.joints.alive.len)
+        mut ji := usize(0)
+        while ji < j_cap {
+            if self.joints.alive[ji] != u8(0) {
+                d := &self.joints.descs[ji]
+                if !d.collide_connected {
+                    ja := d.body_a.index
+                    jb := d.body_b.index
+                    if (ja == bi_a && jb == bi_b) || (ja == bi_b && jb == bi_a) {
+                        return true
+                    }
+                }
+            }
+            ji = ji + usize(1)
+        }
+        false
+    }
+
+    fn emit_manifold(&mut self, ca: usize, cb: usize, spec_dist: f32, has_joints: bool) {
+        if self.col_alive[ca] == u8(0) || self.col_alive[cb] == u8(0) { return }
+        ba_slot := usize(self.col_body_slot[ca])
+        bb_slot := usize(self.col_body_slot[cb])
+        if ba_slot == bb_slot { return }
+
+        bt_a := self.bodies.body_type[ba_slot]
+        bt_b := self.bodies.body_type[bb_slot]
+        if bt_a != BODY_DYNAMIC && bt_b != BODY_DYNAMIC { return }
+
+        sl_a := self.bodies.sleeping[ba_slot] != u8(0)
+        sl_b := self.bodies.sleeping[bb_slot] != u8(0)
+        if sl_a && sl_b { return }
+
+        ga := self.col_group[ca]
+        ma := self.col_mask[ca]
+        gb := self.col_group[cb]
+        mb := self.col_mask[cb]
+        if ga.bit_and(mb) == u32(0) || gb.bit_and(ma) == u32(0) { return }
+
+        if has_joints && self.pair_blocked_by_joint(u32(ba_slot), u32(bb_slot)) { return }
+
+        sa := &self.col_shape[ca]
+        sb := &self.col_shape[cb]
+        off_a := self.col_has_offset[ca] != u8(0)
+        off_b := self.col_has_offset[cb] != u8(0)
+
+        // Reuse existing manifold slot in pre-allocated buffer (zero per-step alloc).
+        idx := self.manifold_count
+        if idx >= usize(self.manifolds.len) {
+            self.manifolds.push(ContactManifold::empty())
+        }
+
+        // Ultra-fast inline path for non-offset Sphere-Sphere (dominates pit/pile scenes).
+        if sa.kind_u8() == SHAPE_SPHERE && sb.kind_u8() == SHAPE_SPHERE && !off_a && !off_b {
+            pa := self.bodies.pos[ba_slot]
+            pb := self.bodies.pos[bb_slot]
+            ra := sa.radius
+            rb := sb.radius
+            rsum := ra + rb
+            max_dist := rsum + spec_dist
+            dx := pb.x - pa.x
+            dy := pb.y - pa.y
+            dz := pb.z - pa.z
+            d2 := dx * dx + dy * dy + dz * dz
+            if d2 > max_dist * max_dist {
+                self.manifolds[idx].count = u32(0)
+                return
+            }
+            dist := d2.sqrt()
+            mut nx := f32(0.0)
+            mut ny := f32(1.0)
+            mut nz := f32(0.0)
+            if dist > f32(1.0e-6) {
+                inv_d := f32(1.0) / dist
+                nx = dx * inv_d
+                ny = dy * inv_d
+                nz = dz * inv_d
+            }
+            pen := rsum - dist
+            n := Vec3::new(nx, ny, nz)
+            (t1, t2) := compute_tangent_basis(n)
+            wax := pa.x + nx * ra
+            way := pa.y + ny * ra
+            waz := pa.z + nz * ra
+            wbx := pb.x - nx * rb
+            wby := pb.y - ny * rb
+            wbz := pb.z - nz * rb
+            // Transform world contact point to body local using flat-scalar conjugate quat.
+            la := quat_rotate_conj_scalar(self.bodies.rot[ba_slot], nx * ra, ny * ra, nz * ra)
+            lb := quat_rotate_conj_scalar(self.bodies.rot[bb_slot], -nx * rb, -ny * rb, -nz * rb)
+            sensor := self.col_is_sensor[ca] != u8(0) || self.col_is_sensor[cb] != u8(0)
+            mut flags := u32(0)
+            if pen < f32(0.0) { flags = flags.bit_or(MANIFOLD_FLAG_SPECULATIVE) }
+            if sensor { flags = flags.bit_or(MANIFOLD_FLAG_IS_SENSOR) }
+
+            m := &mut self.manifolds[idx]
+            m.body_a = BodyId::new(u32(ba_slot), self.bodies.gen[ba_slot])
+            m.body_b = BodyId::new(u32(bb_slot), self.bodies.gen[bb_slot])
+            m.collider_a = ColliderId::new(u32(ca), self.col_gen[ca])
+            m.collider_b = ColliderId::new(u32(cb), self.col_gen[cb])
+            m.normal = n
+            m.tangent1 = t1
+            m.tangent2 = t2
+            m.points[0] = ContactPoint::new(
+                Vec3::new(wax, way, waz),
+                Vec3::new(wbx, wby, wbz),
+                la,
+                lb,
+                n,
+                pen,
+                u32(0),
+            )
+            m.count = u32(1)
+            m.friction = Material::combine_friction(self.col_material[ca].friction, self.col_material[cb].friction)
+            m.restitution = Material::combine_restitution(self.col_material[ca].restitution, self.col_material[cb].restitution)
+            m.flags = flags
+
+            if !sensor && pen > f32(0.0) {
+                if sl_a && bt_a == BODY_DYNAMIC && !sl_b {
+                    self.bodies.wake_slot(ba_slot)
+                    self.sync_body_proxy_active(ba_slot, true)
+                } else if sl_b && bt_b == BODY_DYNAMIC && !sl_a {
+                    self.bodies.wake_slot(bb_slot)
+                    self.sync_body_proxy_active(bb_slot, true)
+                }
+            }
+            self.manifold_count = idx + usize(1)
+            return
+        }
+
+        xfa := self.collider_world_transform(ca)
+        xfb := self.collider_world_transform(cb)
+        self.manifolds[idx].count = u32(0)
+        self.manifolds[idx].flags = u32(0)
+
+        is_convex := sa.kind_u8() == SHAPE_CONVEX_HULL || sb.kind_u8() == SHAPE_CONVEX_HULL
+        hit := if is_convex {
+            collide_convex_shape(sa, &xfa, sb, &xfb, &self.hulls, spec_dist, &mut self.manifolds[idx])
+        } else {
+            collide_shapes(sa, &xfa, sb, &xfb, spec_dist, &mut self.manifolds[idx])
+        }
+        if !hit || self.manifolds[idx].count == u32(0) {
+            self.manifolds[idx].count = u32(0)
+            return
+        }
+
+        // Convert contact local points from collider space to body space when offset exists.
+        m := &mut self.manifolds[idx]
+        m.body_a = BodyId::new(u32(ba_slot), self.bodies.gen[ba_slot])
+        m.body_b = BodyId::new(u32(bb_slot), self.bodies.gen[bb_slot])
+        m.collider_a = ColliderId::new(u32(ca), self.col_gen[ca])
+        m.collider_b = ColliderId::new(u32(cb), self.col_gen[cb])
+        m.friction = Material::combine_friction(self.col_material[ca].friction, self.col_material[cb].friction)
+        m.restitution = Material::combine_restitution(self.col_material[ca].restitution, self.col_material[cb].restitution)
+
+        sensor := self.col_is_sensor[ca] != u8(0) || self.col_is_sensor[cb] != u8(0)
+        if sensor {
+            m.flags = m.flags.bit_or(MANIFOLD_FLAG_IS_SENSOR)
+        }
+
+        if off_a || off_b {
+            bxf_a := Transform::new(self.bodies.pos[ba_slot], self.bodies.rot[ba_slot])
+            bxf_b := Transform::new(self.bodies.pos[bb_slot], self.bodies.rot[bb_slot])
+            pcnt := usize(m.count)
+            for k in 0..pcnt {
+                m.points[k].local_a = bxf_a.inverse_transform_point(m.points[k].world_a)
+                m.points[k].local_b = bxf_b.inverse_transform_point(m.points[k].world_b)
+            }
+        }
+
+        // Wake sleeping dynamic partner on real penetrating contact with an awake body.
+        if !sensor {
+            mut has_pen := false
+            pcnt := usize(m.count)
+            for k in 0..pcnt {
+                if m.points[k].penetration > f32(0.0) {
+                    has_pen = true
+                    break
+                }
+            }
+            if has_pen {
+                if sl_a && bt_a == BODY_DYNAMIC && !sl_b {
+                    self.bodies.wake_slot(ba_slot)
+                    self.sync_body_proxy_active(ba_slot, true)
+                } else if sl_b && bt_b == BODY_DYNAMIC && !sl_a {
+                    self.bodies.wake_slot(bb_slot)
+                    self.sync_body_proxy_active(bb_slot, true)
+                }
+            }
+        }
+
+        self.manifold_count = idx + usize(1)
+    }
+
+    // Fused single-pass body-centric broadphase update + prev_pos snapshot with raw SoA pointers.
+    fn update_moving_broadphase(&mut self) {
+        b_len := usize(self.bodies.alive.len)
+        if b_len == usize(0) { return }
+        alive_p := self.bodies.alive.as_ptr()
+        btype_p := self.bodies.body_type.as_ptr()
+        sleep_p := self.bodies.sleeping.as_ptr()
+        pos_p := self.bodies.pos.as_ptr()
+        rot_p := self.bodies.rot.as_ptr()
+        ppos_p := self.prev_pos.as_mut_ptr()
+        first_p := self.body_first_collider.as_ptr()
+        c_plane_p := self.col_is_plane.as_ptr()
+        c_proxy_p := self.col_proxy_id.as_ptr()
+        c_hoff_p := self.col_has_offset.as_ptr()
+        c_shape_p := self.col_shape.as_ptr()
+        c_lpos_p := self.col_local_pos.as_ptr()
+        c_lrot_p := self.col_local_rot.as_ptr()
+        c_next_p := self.col_next.as_ptr()
+        fast_no_off := !self.has_any_offset
+        unsafe {
+            mut bi := usize(0)
+            while bi < b_len {
+                if alive_p.add(bi).read() != u8(0) && btype_p.add(bi).read() != BODY_STATIC &&
+                    sleep_p.add(bi).read() == u8(0)
+                {
+                    bp := pos_p.add(bi).read()
+                    pp := ppos_p.add(bi).read()
+                    disp := Vec3::new(bp.x - pp.x, bp.y - pp.y, bp.z - pp.z)
+                    ppos_p.add(bi).write(bp)
+                    mut ci := first_p.add(bi).read()
+                    while ci != INVALID_INDEX {
+                        cidx := usize(ci)
+                        if c_plane_p.add(cidx).read() == u8(0) {
+                            pid := c_proxy_p.add(cidx).read()
+                            sh := c_shape_p.add(cidx)
+                            if fast_no_off || c_hoff_p.add(cidx).read() == u8(0) {
+                                if (* sh).kind_u8() == SHAPE_SPHERE {
+                                    r := (* sh).radius
+                                    aabb := Aabb::from_vec3(
+                                        Vec3::new(bp.x - r, bp.y - r, bp.z - r),
+                                        Vec3::new(bp.x + r, bp.y + r, bp.z + r),
+                                    )
+                                    _ := self.broadphase.update(pid, aabb, disp)
+                                } else {
+                                    br := rot_p.add(bi).read()
+                                    aabb := compute_collider_aabb(&(* sh), bp, br, &self.hulls)
+                                    _ := self.broadphase.update(pid, aabb, disp)
+                                }
+                            } else {
+                                br := rot_p.add(bi).read()
+                                wp := br.rotate_vec3(c_lpos_p.add(cidx).read()).add(bp)
+                                wr := br.mul(c_lrot_p.add(cidx).read()).normalize()
+                                aabb := compute_collider_aabb(&(* sh), wp, wr, &self.hulls)
+                                _ := self.broadphase.update(pid, aabb, disp)
+                            }
+                        }
+                        ci = c_next_p.add(cidx).read()
+                    }
+                }
+                bi = bi + usize(1)
+            }
+        }
+    }
+
+    // Fast narrowphase loop for standard worlds (no offset colliders, sensors, custom filters,
+    // convex hulls, joints, or sleeping bodies). Uses hoisted raw SoA pointers and avoids sqrt
+    // on equal friction values.
+    fn emit_manifolds_fast(&mut self, pair_count: usize, spec_dist: f32) {
+        pairs_p := self.broadphase.pairs_ptr()
+        c_bslot_p := self.col_body_slot.as_ptr()
+        c_shape_p := self.col_shape.as_ptr()
+        c_mat_p := self.col_material.as_ptr()
+        c_gen_p := self.col_gen.as_ptr()
+        b_type_p := self.bodies.body_type.as_ptr()
+        b_pos_p := self.bodies.pos.as_ptr()
+        b_rot_p := self.bodies.rot.as_ptr()
+        b_gen_p := self.bodies.gen.as_ptr()
+        mut man_len := usize(self.manifolds.len)
+        mut man_p := self.manifolds.as_mut_ptr()
+        zero := f32(0.0)
+        mut out_n := usize(0)
+
+        unsafe {
+            mut pi := usize(0)
+            while pi < pair_count {
+                pair := pairs_p.add(pi).read()
+                ca := usize(pair.a)
+                cb := usize(pair.b)
+                ba := usize(c_bslot_p.add(ca).read())
+                bb := usize(c_bslot_p.add(cb).read())
+                if ba == bb || (b_type_p.add(ba).read() != BODY_DYNAMIC && b_type_p.add(bb).read() != BODY_DYNAMIC) {
+                    pi = pi + usize(1)
+                    continue
+                }
+                sa := c_shape_p.add(ca)
+                sb := c_shape_p.add(cb)
+                ka := (* sa).kind_u8()
+                kb := (* sb).kind_u8()
+                if ka == SHAPE_SPHERE && kb == SHAPE_SPHERE {
+                    pa := b_pos_p.add(ba).read()
+                    pb := b_pos_p.add(bb).read()
+                    ra := (* sa).radius
+                    rb := (* sb).radius
+                    rsum := ra + rb
+                    md := rsum + spec_dist
+                    dx := pb.x - pa.x
+                    dy := pb.y - pa.y
+                    dz := pb.z - pa.z
+                    d2 := dx * dx + dy * dy + dz * dz
+                    if d2 > md * md {
+                        pi = pi + usize(1)
+                        continue
+                    }
+                    if out_n >= man_len {
+                        self.manifolds.push(ContactManifold::empty())
+                        man_len = usize(self.manifolds.len)
+                        man_p = self.manifolds.as_mut_ptr()
+                    }
+                    dist := d2.sqrt()
+                    mut nx := zero; mut ny := f32(1.0); mut nz := zero
+                    if dist > f32(1.0e-6) {
+                        inv_d := f32(1.0) / dist
+                        nx = dx * inv_d; ny = dy * inv_d; nz = dz * inv_d
+                    }
+                    pen := rsum - dist
+                    n := Vec3::new(nx, ny, nz)
+                    (t1, t2) := compute_tangent_basis(n)
+                    ma := c_mat_p.add(ca).read()
+                    mb := c_mat_p.add(cb).read()
+                    fric := if ma.friction == mb.friction { ma.friction } else { Material::combine_friction(ma.friction, mb.friction) }
+                    rest := if ma.restitution >= mb.restitution { ma.restitution } else { mb.restitution }
+                    la := quat_rotate_conj_scalar(b_rot_p.add(ba).read(), nx * ra, ny * ra, nz * ra)
+                    lb := quat_rotate_conj_scalar(b_rot_p.add(bb).read(), -nx * rb, -ny * rb, -nz * rb)
+                    m_ptr := man_p.add(out_n)
+                    mut flags := u32(0)
+                    if pen < zero { flags = MANIFOLD_FLAG_SPECULATIVE }
+                    (* m_ptr).body_a = BodyId::new(u32(ba), b_gen_p.add(ba).read())
+                    (* m_ptr).body_b = BodyId::new(u32(bb), b_gen_p.add(bb).read())
+                    (* m_ptr).collider_a = ColliderId::new(u32(ca), c_gen_p.add(ca).read())
+                    (* m_ptr).collider_b = ColliderId::new(u32(cb), c_gen_p.add(cb).read())
+                    (* m_ptr).normal = n
+                    (* m_ptr).tangent1 = t1
+                    (* m_ptr).tangent2 = t2
+                    (* m_ptr).points[0] = ContactPoint::new(
+                        Vec3::new(pa.x + nx * ra, pa.y + ny * ra, pa.z + nz * ra),
+                        Vec3::new(pb.x - nx * rb, pb.y - ny * rb, pb.z - nz * rb),
+                        la, lb, n, pen, u32(0),
+                    )
+                    (* m_ptr).count = u32(1)
+                    (* m_ptr).friction = fric
+                    (* m_ptr).restitution = rest
+                    (* m_ptr).flags = flags
+                    out_n = out_n + usize(1)
+                } else {
+                    if out_n >= man_len {
+                        self.manifolds.push(ContactManifold::empty())
+                        man_len = usize(self.manifolds.len)
+                        man_p = self.manifolds.as_mut_ptr()
+                    }
+                    xfa := Transform::new(b_pos_p.add(ba).read(), b_rot_p.add(ba).read())
+                    xfb := Transform::new(b_pos_p.add(bb).read(), b_rot_p.add(bb).read())
+                    m_ptr := man_p.add(out_n)
+                    (* m_ptr).count = u32(0)
+                    (* m_ptr).flags = u32(0)
+                    if collide_shapes(&(* sa), &xfa, &(* sb), &xfb, spec_dist, &mut(* m_ptr)) && (* m_ptr).count > u32(0) {
+                        ma := c_mat_p.add(ca).read()
+                        mb := c_mat_p.add(cb).read()
+                        (* m_ptr).body_a = BodyId::new(u32(ba), b_gen_p.add(ba).read())
+                        (* m_ptr).body_b = BodyId::new(u32(bb), b_gen_p.add(bb).read())
+                        (* m_ptr).collider_a = ColliderId::new(u32(ca), c_gen_p.add(ca).read())
+                        (* m_ptr).collider_b = ColliderId::new(u32(cb), c_gen_p.add(cb).read())
+                        (* m_ptr).friction = if ma.friction == mb.friction { ma.friction } else { Material::combine_friction(ma.friction, mb.friction) }
+                        (* m_ptr).restitution = if ma.restitution >= mb.restitution { ma.restitution } else { mb.restitution }
+                        out_n = out_n + usize(1)
+                    } else {
+                        (* m_ptr).count = u32(0)
+                    }
+                }
+                pi = pi + usize(1)
+            }
+        }
+        self.manifold_count = out_n
+    }
+
+    // Fast plane-vs-dynamic narrowphase pass for standard worlds (matches emit_manifold order:
+    // collider_a = plane, collider_b = dynamic shape, normal = plane -> shape).
+    fn emit_plane_manifolds_fast(&mut self, spec_dist: f32) {
+        plen := usize(self.plane_colliders.len)
+        clen := usize(self.col_alive.len)
+        if plen == usize(0) || clen == usize(0) { return }
+        pcol_p := self.plane_colliders.as_ptr()
+        c_alive_p := self.col_alive.as_ptr()
+        c_plane_p := self.col_is_plane.as_ptr()
+        c_bslot_p := self.col_body_slot.as_ptr()
+        c_shape_p := self.col_shape.as_ptr()
+        c_mat_p := self.col_material.as_ptr()
+        c_gen_p := self.col_gen.as_ptr()
+        b_type_p := self.bodies.body_type.as_ptr()
+        b_pos_p := self.bodies.pos.as_ptr()
+        b_rot_p := self.bodies.rot.as_ptr()
+        b_gen_p := self.bodies.gen.as_ptr()
+        mut man_len := usize(self.manifolds.len)
+        mut man_p := self.manifolds.as_mut_ptr()
+        mut out_n := self.manifold_count
+        zero := f32(0.0)
+        max_sep := if spec_dist > zero { spec_dist } else { zero }
+
+        unsafe {
+            mut p_idx := usize(0)
+            while p_idx < plen {
+                pc := usize(pcol_p.add(p_idx).read())
+                if c_alive_p.add(pc).read() == u8(0) {
+                    p_idx = p_idx + usize(1)
+                    continue
+                }
+                p_bslot := usize(c_bslot_p.add(pc).read())
+                p_pos := b_pos_p.add(p_bslot).read()
+                p_rot := b_rot_p.add(p_bslot).read()
+                p_sh := c_shape_p.add(pc)
+                p_mat := c_mat_p.add(pc).read()
+                p_bgen := b_gen_p.add(p_bslot).read()
+                p_cgen := c_gen_p.add(pc).read()
+                p_bid := BodyId::new(u32(p_bslot), p_bgen)
+                p_cid := ColliderId::new(u32(pc), p_cgen)
+                xf_p := Transform::new(p_pos, p_rot)
+                wn := p_rot.rotate_vec3((* p_sh).normal)
+                wn_len_sq := wn.x * wn.x + wn.y * wn.y + wn.z * wn.z
+                mut pnx := wn.x; mut pny := wn.y; mut pnz := wn.z
+                if (wn_len_sq - f32(1.0)).abs() >= f32(1.0e-4) && wn_len_sq > f32(1.0e-12) {
+                    inv_wn := f32(1.0) / wn_len_sq.sqrt()
+                    pnx = wn.x * inv_wn; pny = wn.y * inv_wn; pnz = wn.z * inv_wn
+                }
+                pd := (* p_sh).plane_d + pnx * p_pos.x + pny * p_pos.y + pnz * p_pos.z
+                pn := Vec3::new(pnx, pny, pnz)
+                (pt1, pt2) := compute_tangent_basis(pn)
+
+                mut ci := usize(0)
+                while ci < clen {
+                    if c_alive_p.add(ci).read() != u8(0) && c_plane_p.add(ci).read() == u8(0) {
+                        bslot := usize(c_bslot_p.add(ci).read())
+                        if b_type_p.add(bslot).read() == BODY_DYNAMIC {
+                            sh := c_shape_p.add(ci)
+                            k := (* sh).kind_u8()
+                            bp := b_pos_p.add(bslot).read()
+                            dist := pnx * bp.x + pny * bp.y + pnz * bp.z - pd
+                            if k == SHAPE_SPHERE {
+                                r := (* sh).radius
+                                r_eff := if r > zero { r } else { zero }
+                                pen := r_eff - dist
+                                if pen < -max_sep || !is_finite_f32(pen) {
+                                    ci = ci + usize(1)
+                                    continue
+                                }
+                                if out_n >= man_len {
+                                    self.manifolds.push(ContactManifold::empty())
+                                    man_len = usize(self.manifolds.len)
+                                    man_p = self.manifolds.as_mut_ptr()
+                                }
+                                wax := bp.x - pnx * dist
+                                way := bp.y - pny * dist
+                                waz := bp.z - pnz * dist
+                                wbx := bp.x - pnx * r_eff
+                                wby := bp.y - pny * r_eff
+                                wbz := bp.z - pnz * r_eff
+                                la := quat_rotate_conj_scalar(p_rot, wax - p_pos.x, way - p_pos.y, waz - p_pos.z)
+                                lb := quat_rotate_conj_scalar(b_rot_p.add(bslot).read(), -pnx * r_eff, -pny * r_eff, -pnz * r_eff)
+                                mb := c_mat_p.add(ci).read()
+                                fric := if p_mat.friction == mb.friction { p_mat.friction } else { Material::combine_friction(p_mat.friction, mb.friction) }
+                                rest := if p_mat.restitution >= mb.restitution { p_mat.restitution } else { mb.restitution }
+                                m_ptr := man_p.add(out_n)
+                                (* m_ptr).body_a = p_bid
+                                (* m_ptr).body_b = BodyId::new(u32(bslot), b_gen_p.add(bslot).read())
+                                (* m_ptr).collider_a = p_cid
+                                (* m_ptr).collider_b = ColliderId::new(u32(ci), c_gen_p.add(ci).read())
+                                (* m_ptr).normal = pn
+                                (* m_ptr).tangent1 = pt1
+                                (* m_ptr).tangent2 = pt2
+                                (* m_ptr).points[0] = ContactPoint::new(
+                                    Vec3::new(wax, way, waz),
+                                    Vec3::new(wbx, wby, wbz),
+                                    la, lb, pn, pen, FEAT_SPHERE_PLANE_WORLD,
+                                )
+                                (* m_ptr).count = u32(1)
+                                (* m_ptr).friction = fric
+                                (* m_ptr).restitution = rest
+                                (* m_ptr).flags = if pen < zero { MANIFOLD_FLAG_SPECULATIVE } else { u32(0) }
+                                out_n = out_n + usize(1)
+                            } else {
+                                // Conservative bounding-radius reject skips airborne boxes/capsules without rotation math.
+                                r_bound := if k == SHAPE_BOX {
+                                    he := (* sh).half_extents
+                                    he.x + he.y + he.z
+                                } else if k == SHAPE_CAPSULE {
+                                    (* sh).radius + (* sh).half_height
+                                } else {
+                                    f32(1.0e30)
+                                }
+                                if dist > r_bound + max_sep {
+                                    ci = ci + usize(1)
+                                    continue
+                                }
+                                if out_n >= man_len {
+                                    self.manifolds.push(ContactManifold::empty())
+                                    man_len = usize(self.manifolds.len)
+                                    man_p = self.manifolds.as_mut_ptr()
+                                }
+                                xf_b := Transform::new(bp, b_rot_p.add(bslot).read())
+                                m_ptr := man_p.add(out_n)
+                                (* m_ptr).count = u32(0)
+                                (* m_ptr).flags = u32(0)
+                                if collide_shapes(&(* p_sh), &xf_p, &(* sh), &xf_b, spec_dist, &mut(* m_ptr)) && (* m_ptr).count > u32(0) {
+                                    mb := c_mat_p.add(ci).read()
+                                    (* m_ptr).body_a = p_bid
+                                    (* m_ptr).body_b = BodyId::new(u32(bslot), b_gen_p.add(bslot).read())
+                                    (* m_ptr).collider_a = p_cid
+                                    (* m_ptr).collider_b = ColliderId::new(u32(ci), c_gen_p.add(ci).read())
+                                    (* m_ptr).friction = if p_mat.friction == mb.friction { p_mat.friction } else { Material::combine_friction(p_mat.friction, mb.friction) }
+                                    (* m_ptr).restitution = if p_mat.restitution >= mb.restitution { p_mat.restitution } else { mb.restitution }
+                                    out_n = out_n + usize(1)
+                                } else {
+                                    (* m_ptr).count = u32(0)
+                                }
+                            }
+                        }
+                    }
+                    ci = ci + usize(1)
+                }
+                p_idx = p_idx + usize(1)
+            }
+        }
+        self.manifold_count = out_n
+    }
+
+    // ---- Simulation Step ----
+
+    pub fn step(&mut self, dt: f32) -> StepStats {
+        if !is_finite_f32(dt) || dt <= f32(0.0) || self.bodies.alive_count() == u32(0) {
+            return self.last_stats
+        }
+
+        substeps := if self.config.substeps == u32(0) { u32(1) } else { self.config.substeps }
+        h := dt / f32(substeps)
+        has_planes := self.plane_colliders.len > 0
+        has_joints := self.joints.live_count() > 0
+
+        mut final_pairs := u32(0)
+        mut final_manifolds := u32(0)
+        mut final_points := u32(0)
+        mut final_islands := u32(0)
+        mut total_sleeps := u32(0)
+
+        for _ in 0..substeps {
+            // 1. Integrate forces & gravity into velocities (4-wide SIMD).
+            self.bodies.integrate_velocities(
+                self.config.gravity, h, self.config.max_linear_speed, self.config.max_angular_speed,
+            )
+
+            // 2. Update dynamic/kinematic broadphase proxies + prev_pos snapshot in one pass.
+            self.update_moving_broadphase()
+
+            // 3. Broadphase pair generation (zero alloc steady state).
+            pair_count := self.broadphase.compute_pairs()
+            final_pairs = u32(pair_count)
+
+            // 4. Narrowphase (BVH pairs + infinite planes).
+            prev_mcount := self.manifold_count
+            self.manifold_count = usize(0)
+            spec_dist := self.config.speculative_distance
+
+            fast_world := !has_joints && !self.config.sleep_enabled &&
+                !self.has_any_sleeping &&
+                !self.has_any_offset && !self.has_any_sensor &&
+                !self.has_any_custom_filter && !self.has_any_convex
+
+            if pair_count > usize(0) {
+                if fast_world {
+                    self.emit_manifolds_fast(pair_count, spec_dist)
+                } else {
+                    pairs_p := self.broadphase.pairs_ptr()
+                    mut pi := usize(0)
+                    while pi < pair_count {
+                        pair := unsafe { pairs_p.add(pi).read() }
+                        self.emit_manifold(usize(pair.a), usize(pair.b), spec_dist, has_joints)
+                        pi = pi + usize(1)
+                    }
+                }
+            }
+
+            if has_planes {
+                if fast_world {
+                    self.emit_plane_manifolds_fast(spec_dist)
+                } else {
+                    plen := usize(self.plane_colliders.len)
+                    clen := usize(self.col_alive.len)
+                    mut p_idx := usize(0)
+                    while p_idx < plen {
+                        pc := usize(self.plane_colliders[p_idx])
+                        mut ci := usize(0)
+                        while ci < clen {
+                            if self.col_alive[ci] != u8(0) && self.col_is_plane[ci] == u8(0) {
+                                bslot := usize(self.col_body_slot[ci])
+                                if self.bodies.body_type[bslot] == BODY_DYNAMIC &&
+                                    self.bodies.sleeping[bslot] == u8(0)
+                                {
+                                    self.emit_manifold(pc, ci, spec_dist, has_joints)
+                                }
+                            }
+                            ci = ci + usize(1)
+                        }
+                        p_idx = p_idx + usize(1)
+                    }
+                }
+            }
+
+            // Clear stale manifold counts beyond active range & count active points via raw pointers.
+            man_len := usize(self.manifolds.len)
+            man_p := self.manifolds.as_mut_ptr()
+            mut mi := self.manifold_count
+            clear_end := if prev_mcount < man_len { prev_mcount } else { man_len }
+            unsafe {
+                while mi < clear_end {
+                    (* man_p.add(mi)).count = u32(0)
+                    mi = mi + usize(1)
+                }
+            }
+            mut pt_sum := u32(0)
+            mut mc := usize(0)
+            unsafe {
+                while mc < self.manifold_count {
+                    pt_sum = pt_sum + (* man_p.add(mc)).count
+                    mc = mc + usize(1)
+                }
+            }
+            final_manifolds = u32(self.manifold_count)
+            final_points = pt_sum
+
+            // 5. Fast path when no contacts and no joints exist (e.g. free-fall / sparse broadphase).
+            if self.manifold_count == usize(0) && !has_joints {
+                self.bodies.integrate_positions(h)
+                if self.config.warm_start {
+                    self.cache.begin_step()
+                    self.step_index = self.step_index.wrapping_add(u32(1))
+                    if self.step_index % CACHE_PRUNE_INTERVAL == u32(0) {
+                        _ := self.cache.prune_stale(CACHE_MAX_AGE)
+                    }
+                }
+            } else {
+                // Fused single-pass ManifoldCache warm-start + direct SoA4 emit when enabled.
+                if self.config.warm_start {
+                    self.solver.prepare_contacts_warm(
+                        &mut self.manifolds,
+                        &mut self.cache,
+                        &self.bodies.pos,
+                        &self.bodies.rot,
+                        &self.bodies.lin_vel,
+                        &self.bodies.ang_vel,
+                        &self.bodies.inv_mass,
+                        &self.bodies.inv_inertia_world,
+                        &self.bodies.body_type,
+                        &self.config,
+                        h,
+                    )
+                } else {
+                    self.solver.prepare_contacts(
+                        &self.manifolds,
+                        &self.bodies.pos,
+                        &self.bodies.rot,
+                        &self.bodies.lin_vel,
+                        &self.bodies.ang_vel,
+                        &self.bodies.inv_mass,
+                        &self.bodies.inv_inertia_world,
+                        &self.bodies.body_type,
+                        &self.config,
+                        h,
+                    )
+                }
+                if has_joints {
+                    self.solver.prepare_joints(
+                        &self.joints,
+                        &self.bodies.pos,
+                        &self.bodies.rot,
+                        &self.bodies.inv_mass,
+                        &self.bodies.inv_inertia_world,
+                        &self.bodies.body_type,
+                        h,
+                    )
+                }
+
+                self.solver.warm_start(
+                    &mut self.bodies.lin_vel,
+                    &mut self.bodies.ang_vel,
+                    &self.bodies.inv_mass,
+                    &self.bodies.inv_inertia_world,
+                    &self.bodies.body_type,
+                )
+                self.solver.solve_velocities(
+                    &mut self.bodies.lin_vel,
+                    &mut self.bodies.ang_vel,
+                    self.config.velocity_iters,
+                )
+
+                // Integrate positions & quaternions (4-wide SIMD) between solve and relax.
+                self.bodies.integrate_positions(h)
+
+                if has_joints {
+                    self.solver.solve_joint_positions(
+                        &self.joints,
+                        &mut self.bodies.pos,
+                        &mut self.bodies.rot,
+                        &self.bodies.inv_mass,
+                        &self.bodies.inv_inertia_world,
+                        &self.bodies.body_type,
+                        JOINT_POS_ITERS,
+                    )
+                    self.bodies.update_inv_inertia_world()
+                }
+
+                self.solver.relax_velocities(
+                    &mut self.bodies.lin_vel,
+                    &mut self.bodies.ang_vel,
+                    self.config.relax_iters,
+                )
+                self.solver.apply_restitution(&mut self.bodies.lin_vel, &mut self.bodies.ang_vel)
+                self.solver.store_impulses(&mut self.manifolds, &mut self.joints, &mut self.cache)
+
+                self.step_index = self.step_index.wrapping_add(u32(1))
+                if self.config.warm_start && self.step_index % CACHE_PRUNE_INTERVAL == u32(0) {
+                    _ := self.cache.prune_stale(CACHE_MAX_AGE)
+                }
+            }
+        }
+
+        // Clear accumulated forces/torques once at end of step (preserved across substeps).
+        self.bodies.clear_forces()
+
+        // Island building & island-level sleep eligibility once per external step.
+        if self.config.sleep_enabled {
+            b_len := usize(self.bodies.alive.len)
+            if self.manifold_count == usize(0) && !has_joints {
+                mut bi := usize(0)
+                while bi < b_len {
+                    if self.bodies.alive[bi] != u8(0) && self.bodies.body_type[bi] == BODY_DYNAMIC &&
+                        self.bodies.sleeping[bi] == u8(0)
+                    {
+                        if self.bodies.update_sleep_body(
+                            bi,
+                            self.config.sleep_linear_threshold,
+                            self.config.sleep_angular_threshold,
+                            self.config.sleep_time_threshold,
+                            dt,
+                        ) {
+                            self.sync_body_proxy_active(bi, false)
+                            total_sleeps = total_sleeps + u32(1)
+                        }
+                    }
+                    bi = bi + usize(1)
+                }
+            } else {
+                self.islands.build(
+                    b_len,
+                    &self.bodies.body_type,
+                    &self.bodies.sleeping,
+                    &self.manifolds,
+                    &self.joints,
+                )
+                final_islands = u32(self.islands.island_count())
+                total_sleeps = self.islands.update_sleep_eligibility(
+                    b_len,
+                    &mut self.bodies.lin_vel,
+                    &mut self.bodies.ang_vel,
+                    &mut self.bodies.sleep_timer,
+                    &self.bodies.allow_sleep,
+                    &self.bodies.body_type,
+                    &mut self.bodies.sleeping,
+                    &self.config,
+                    dt,
+                )
+                if total_sleeps > u32(0) {
+                    mut bi := usize(0)
+                    while bi < b_len {
+                        if self.bodies.alive[bi] != u8(0) && self.bodies.body_type[bi] == BODY_DYNAMIC &&
+                            self.bodies.sleeping[bi] != u8(0)
+                        {
+                            self.sync_body_proxy_active(bi, false)
+                        }
+                        bi = bi + usize(1)
+                    }
+                }
+            }
+        }
+
+        // Count awake dynamic bodies via raw pointers (avoids 30k bounds checks on 10k scenes).
+        mut awake := u32(0)
+        b_len := usize(self.bodies.alive.len)
+        alive_p := self.bodies.alive.as_ptr()
+        btype_p := self.bodies.body_type.as_ptr()
+        sleep_p := self.bodies.sleeping.as_ptr()
+        mut bi := usize(0)
+        unsafe {
+            while bi < b_len {
+                if alive_p.add(bi).read() != u8(0) && btype_p.add(bi).read() == BODY_DYNAMIC &&
+                    sleep_p.add(bi).read() == u8(0)
+                {
+                    awake = awake + u32(1)
+                }
+                bi = bi + usize(1)
+            }
+        }
+
+        self.last_stats = StepStats {
+            body_count: self.bodies.alive_count(),
+            awake_count: awake,
+            island_count: final_islands,
+            broadphase_pairs: final_pairs,
+            active_manifolds: final_manifolds,
+            contact_points: final_points,
+            joint_count: u32(self.joints.live_count()),
+            sleep_transitions: total_sleeps,
+        }
+        self.last_stats
+    }
+
+    // ---- Spatial Queries ----
+
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max_t: f32) -> RaycastHit {
+        mut it := RayIter::empty()
+        self.raycast_with_iter(origin, dir, max_t, &mut it)
+    }
+
+    // Fast 4-wide NEON QBVH4 traversal for static tree using caller-reused RayIter stack (zero
+    // per-ray memzero) and tagged-leaf pushing (zero out-of-line leaf helper calls, register-resident
+    // best_hit/best_dist/best_ci/max_t4). Returns (hit, best_dist, best_ci).
+    fn raycast_static_qbvh_dist(
+        &self,
+        ox: f32, oy: f32, oz: f32,
+        dx: f32, dy: f32, dz: f32,
+        init_best_hit: bool,
+        init_best_dist: f32,
+        init_ci: u32,
+        it: &mut RayIter,
+    ) -> (bool, f32, u32) {
+        qroot := self.broadphase.static_qbvh_root()
+        if qroot == NODE_NULL { return (init_best_hit, init_best_dist, init_ci) }
+        qbase := self.broadphase.static_qbvh_ptr()
+
+        idx := f32(1.0) / dx
+        idy := f32(1.0) / dy
+        idz := f32(1.0) / dz
+        idx4 := F32x4::splat(idx)
+        idy4 := F32x4::splat(idy)
+        idz4 := F32x4::splat(idz)
+        oxi4 := F32x4::splat(-ox * idx)
+        oyi4 := F32x4::splat(-oy * idy)
+        ozi4 := F32x4::splat(-oz * idz)
+        zero4 := F32x4::zero()
+        mut max_t4 := F32x4::splat(init_best_dist)
+
+        mut best_hit := init_best_hit
+        mut best_dist := init_best_dist
+        mut best_ci := init_ci
+
+        col_len := usize(self.col_alive.len)
+        col_alive_p := self.col_alive.as_ptr()
+        col_bslot_p := self.col_body_slot.as_ptr()
+        col_hoff_p := self.col_has_offset.as_ptr()
+        col_shape_p := self.col_shape.as_ptr()
+        body_pos_p := self.bodies.pos.as_ptr()
+        body_rot_p := self.bodies.rot.as_ptr()
+
+        stack_p := it.stack_node.as_mut_ptr()
+        mut sp := usize(1)
+        unsafe { stack_p.write(qroot) }
+        sign_mask := u32(0x8888)
+
+        unsafe {
+            while sp > usize(0) {
+                sp = sp - usize(1)
+                entry := stack_p.add(sp).read()
+                if entry.bit_and(QBVH_LEAF_TAG) != u32(0) {
+                    cid := entry.bit_and(u32(0x7fff_ffff))
+                    ci := usize(cid)
+                    if ci < col_len && col_alive_p.add(ci).read() != u8(0) {
+                        bslot := usize(col_bslot_p.add(ci).read())
+                        bp := body_pos_p.add(bslot).read()
+                        bq := body_rot_p.add(bslot).read()
+                        has_off := col_hoff_p.add(ci).read() != u8(0)
+                        sh := col_shape_p.add(ci)
+                        sk := (* sh).kind_u8()
+                        mut hd := f32(-1.0)
+                        if !has_off && sk == SHAPE_SPHERE {
+                            hd = raycast_sphere_t(bp.x, bp.y, bp.z, (* sh).radius, ox, oy, oz, dx, dy, dz, best_dist)
+                        } else if !has_off && sk == SHAPE_BOX {
+                            (lox, loy, loz) := quat_rotate_conj_tuple(bq, ox - bp.x, oy - bp.y, oz - bp.z)
+                            (ldx, ldy, ldz) := quat_rotate_conj_tuple(bq, dx, dy, dz)
+                            he := (* sh).half_extents
+                            hd = raycast_box_t(he.x, he.y, he.z, lox, loy, loz, ldx, ldy, ldz, best_dist)
+                        } else if !has_off && sk == SHAPE_CAPSULE {
+                            (lox, loy, loz) := quat_rotate_conj_tuple(bq, ox - bp.x, oy - bp.y, oz - bp.z)
+                            (ldx, ldy, ldz) := quat_rotate_conj_tuple(bq, dx, dy, dz)
+                            hd = raycast_capsule_t((* sh).radius, (* sh).half_height, lox, loy, loz, ldx, ldy, ldz, best_dist)
+                        } else {
+                            xf := self.collider_world_transform(ci)
+                            hit := raycast_shape(&(* sh), &xf, &self.hulls, Vec3::new(ox, oy, oz), Vec3::new(dx, dy, dz), best_dist)
+                            if hit.hit { hd = hit.t }
+                        }
+                        if hd >= f32(0.0) && hd <= best_dist {
+                            best_hit = true
+                            best_dist = hd
+                            best_ci = cid
+                            max_t4 = F32x4::splat(hd)
+                        }
+                    }
+                    continue
+                }
+
+                qu := qbase.add(usize(entry).shl(usize(5)))
+                qf := qu.cast<f32>()
+
+                tx0 := F32x4::load_unaligned(qf.add(QBVH_MIN_X)).mul_add(idx4, oxi4)
+                tx1 := F32x4::load_unaligned(qf.add(QBVH_MAX_X)).mul_add(idx4, oxi4)
+                ty0 := F32x4::load_unaligned(qf.add(QBVH_MIN_Y)).mul_add(idy4, oyi4)
+                ty1 := F32x4::load_unaligned(qf.add(QBVH_MAX_Y)).mul_add(idy4, oyi4)
+                tz0 := F32x4::load_unaligned(qf.add(QBVH_MIN_Z)).mul_add(idz4, ozi4)
+                tz1 := F32x4::load_unaligned(qf.add(QBVH_MAX_Z)).mul_add(idz4, ozi4)
+
+                tmin := tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(zero4)
+                tmax := tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(max_t4)
+                miss := U8x16::from_v128(tmax.sub(tmin).to_v128()).movemask()
+                if miss.bit_and(sign_mask) == sign_mask { continue }
+
+                qm := qu.add(QBVH_META).read()
+                // Push matching children (leaves tagged with QBVH_LEAF_TAG so LIFO tests leaves immediately).
+                if qm.bit_and(u32(0x1)) != u32(0) && miss.bit_and(u32(0x8)) == u32(0) && sp < usize(128) {
+                    cid := qu.add(QBVH_CHILD).read()
+                    tag := if qm.bit_and(u32(0x10)) != u32(0) { QBVH_LEAF_TAG } else { u32(0) }
+                    stack_p.add(sp).write(cid.bit_or(tag)); sp = sp + usize(1)
+                }
+                if qm.bit_and(u32(0x2)) != u32(0) && miss.bit_and(u32(0x80)) == u32(0) && sp < usize(128) {
+                    cid := qu.add(QBVH_CHILD + usize(1)).read()
+                    tag := if qm.bit_and(u32(0x20)) != u32(0) { QBVH_LEAF_TAG } else { u32(0) }
+                    stack_p.add(sp).write(cid.bit_or(tag)); sp = sp + usize(1)
+                }
+                if qm.bit_and(u32(0x4)) != u32(0) && miss.bit_and(u32(0x800)) == u32(0) && sp < usize(128) {
+                    cid := qu.add(QBVH_CHILD + usize(2)).read()
+                    tag := if qm.bit_and(u32(0x40)) != u32(0) { QBVH_LEAF_TAG } else { u32(0) }
+                    stack_p.add(sp).write(cid.bit_or(tag)); sp = sp + usize(1)
+                }
+                if qm.bit_and(u32(0x8)) != u32(0) && miss.bit_and(u32(0x8000)) == u32(0) && sp < usize(128) {
+                    cid := qu.add(QBVH_CHILD + usize(3)).read()
+                    tag := if qm.bit_and(u32(0x80)) != u32(0) { QBVH_LEAF_TAG } else { u32(0) }
+                    stack_p.add(sp).write(cid.bit_or(tag)); sp = sp + usize(1)
+                }
+            }
+        }
+        (best_hit, best_dist, best_ci)
+    }
+
+    // Fast non-parallel BVH traversal helper (small stack frame, register-resident ray constants).
+    // Returns (hit, best_dist, nx, ny, nz, best_ci).
+    fn raycast_bvh_no_par(
+        &self,
+        origin: Vec3,
+        ox: f32, oy: f32, oz: f32,
+        dx: f32, dy: f32, dz: f32,
+        init_best_hit: bool,
+        init_best_dist: f32,
+        init_nx: f32, init_ny: f32, init_nz: f32,
+        init_ci: u32,
+        start_tree: i32,
+    ) -> (bool, f32, f32, f32, f32, u32) {
+        zero := f32(0.0)
+        idx := f32(1.0) / dx
+        idy := f32(1.0) / dy
+        idz := f32(1.0) / dz
+        ox_idx := -ox * idx
+        oy_idy := -oy * idy
+        oz_idz := -oz * idz
+        nx_off := if dx >= zero { F_MIN_X } else { F_MAX_X }
+        fx_off := if dx >= zero { F_MAX_X } else { F_MIN_X }
+        ny_off := if dy >= zero { F_MIN_Y } else { F_MAX_Y }
+        fy_off := if dy >= zero { F_MAX_Y } else { F_MIN_Y }
+        nz_off := if dz >= zero { F_MIN_Z } else { F_MAX_Z }
+        fz_off := if dz >= zero { F_MAX_Z } else { F_MIN_Z }
+
+        mut best_hit := init_best_hit
+        mut best_dist := init_best_dist
+        mut best_nx := init_nx
+        mut best_ny := init_ny
+        mut best_nz := init_nz
+        mut best_ci := init_ci
+
+        col_len := usize(self.col_alive.len)
+        col_alive_p := self.col_alive.as_ptr()
+        col_bslot_p := self.col_body_slot.as_ptr()
+        col_hoff_p := self.col_has_offset.as_ptr()
+        col_shape_p := self.col_shape.as_ptr()
+        body_pos_p := self.bodies.pos.as_ptr()
+        body_rot_p := self.bodies.rot.as_ptr()
+
+        mut stack_n: [u32; 128] = [u32(0); 128]
+        mut stack_t: [f32; 128] = [zero; 128]
+
+        for tree_i in start_tree..2 {
+            root := if tree_i == 0 { self.broadphase.static_root() } else { self.broadphase.dynamic_root() }
+            if root == NODE_NULL { continue }
+            base_u := if tree_i == 0 { self.broadphase.static_nodes_ptr() } else { self.broadphase.dynamic_nodes_ptr() }
+
+            unsafe {
+                rnf := base_u.add(usize(root).shl(usize(3))).cast<f32>()
+                rta := fmax_f(fmax_f(rnf.add(nx_off).read().mul_add(idx, ox_idx), rnf.add(ny_off).read().mul_add(idy, oy_idy)), fmax_f(rnf.add(nz_off).read().mul_add(idz, oz_idz), zero))
+                rtb := fmin_f(fmin_f(rnf.add(fx_off).read().mul_add(idx, ox_idx), rnf.add(fy_off).read().mul_add(idy, oy_idy)), fmin_f(rnf.add(fz_off).read().mul_add(idz, oz_idz), best_dist))
+                if rta > rtb { continue }
+
+                mut sp := usize(0)
+                mut cur := root
+                while true {
+                    nu := base_u.add(usize(cur).shl(usize(3)))
+                    meta := nu.add(W_META).read()
+                    if meta.bit_and(META_LEAF) != u32(0) {
+                        ci := usize(nu.add(W_C1_OR_USER).read())
+                        if ci < col_len && col_alive_p.add(ci).read() != u8(0) {
+                            bslot := usize(col_bslot_p.add(ci).read())
+                            bp := body_pos_p.add(bslot).read()
+                            bq := body_rot_p.add(bslot).read()
+                            has_off := col_hoff_p.add(ci).read() != u8(0)
+                            sv := col_shape_p.add(ci).read()
+                            k := sv.kind_u8()
+                            if !has_off && k == SHAPE_SPHERE {
+                                (hok, hd, hnx, hny, hnz) := raycast_sphere_fast(
+                                    bp.x, bp.y, bp.z, sv.radius, ox, oy, oz, dx, dy, dz, best_dist,
+                                )
+                                if hok && hd <= best_dist {
+                                    best_hit = true; best_dist = hd
+                                    best_nx = hnx; best_ny = hny; best_nz = hnz; best_ci = u32(ci)
+                                }
+                            } else if !has_off && k == SHAPE_BOX {
+                                (lox, loy, loz) := quat_rotate_conj_tuple(bq, ox - bp.x, oy - bp.y, oz - bp.z)
+                                (ldx, ldy, ldz) := quat_rotate_conj_tuple(bq, dx, dy, dz)
+                                he := sv.half_extents
+                                (hok, hd, lnx, lny, lnz) := raycast_box_local_fast(
+                                    he.x, he.y, he.z, lox, loy, loz, ldx, ldy, ldz, best_dist,
+                                )
+                                if hok && hd <= best_dist {
+                                    (wnx, wny, wnz) := quat_rotate_scalar_v(bq, lnx, lny, lnz)
+                                    best_hit = true; best_dist = hd
+                                    best_nx = wnx; best_ny = wny; best_nz = wnz; best_ci = u32(ci)
+                                }
+                            } else if !has_off && k == SHAPE_CAPSULE {
+                                (lox, loy, loz) := quat_rotate_conj_tuple(bq, ox - bp.x, oy - bp.y, oz - bp.z)
+                                (ldx, ldy, ldz) := quat_rotate_conj_tuple(bq, dx, dy, dz)
+                                (hok, hd, lnx, lny, lnz) := raycast_capsule_local_fast(
+                                    sv.radius, sv.half_height, lox, loy, loz, ldx, ldy, ldz, best_dist,
+                                )
+                                if hok && hd <= best_dist {
+                                    (wnx, wny, wnz) := quat_rotate_scalar_v(bq, lnx, lny, lnz)
+                                    best_hit = true; best_dist = hd
+                                    best_nx = wnx; best_ny = wny; best_nz = wnz; best_ci = u32(ci)
+                                }
+                            } else {
+                                xf := self.collider_world_transform(ci)
+                                hit := raycast_shape(&sv, &xf, &self.hulls, origin, Vec3::new(dx, dy, dz), best_dist)
+                                if hit.hit && hit.t <= best_dist {
+                                    best_hit = true; best_dist = hit.t
+                                    best_nx = hit.normal.x; best_ny = hit.normal.y; best_nz = hit.normal.z
+                                    best_ci = u32(ci)
+                                }
+                            }
+                        }
+                    } else {
+                        c0 := meta.bit_and(META_IDX_MASK)
+                        c1 := nu.add(W_C1_OR_USER).read()
+                        n0f := base_u.add(usize(c0).shl(usize(3))).cast<f32>()
+                        t0a := fmax_f(fmax_f(n0f.add(nx_off).read().mul_add(idx, ox_idx), n0f.add(ny_off).read().mul_add(idy, oy_idy)), fmax_f(n0f.add(nz_off).read().mul_add(idz, oz_idz), zero))
+                        t0b := fmin_f(fmin_f(n0f.add(fx_off).read().mul_add(idx, ox_idx), n0f.add(fy_off).read().mul_add(idy, oy_idy)), fmin_f(n0f.add(fz_off).read().mul_add(idz, oz_idz), best_dist))
+                        h0 := t0a <= t0b
+
+                        n1f := base_u.add(usize(c1).shl(usize(3))).cast<f32>()
+                        t1a := fmax_f(fmax_f(n1f.add(nx_off).read().mul_add(idx, ox_idx), n1f.add(ny_off).read().mul_add(idy, oy_idy)), fmax_f(n1f.add(nz_off).read().mul_add(idz, oz_idz), zero))
+                        t1b := fmin_f(fmin_f(n1f.add(fx_off).read().mul_add(idx, ox_idx), n1f.add(fy_off).read().mul_add(idy, oy_idy)), fmin_f(n1f.add(fz_off).read().mul_add(idz, oz_idz), best_dist))
+                        h1 := t1a <= t1b
+
+                        if h0 && h1 {
+                            if t0a <= t1a {
+                                if sp < usize(128) { stack_n[sp] = c1; stack_t[sp] = t1a; sp = sp + usize(1) }
+                                cur = c0; continue
+                            }
+                            if sp < usize(128) { stack_n[sp] = c0; stack_t[sp] = t0a; sp = sp + usize(1) }
+                            cur = c1; continue
+                        }
+                        if h0 { cur = c0; continue }
+                        if h1 { cur = c1; continue }
+                    }
+
+                    mut popped := false
+                    while sp > usize(0) {
+                        sp = sp - usize(1)
+                        if stack_t[sp] <= best_dist {
+                            cur = stack_n[sp]
+                            popped = true
+                            break
+                        }
+                    }
+                    if !popped { break }
+                }
+            }
+        }
+        (best_hit, best_dist, best_nx, best_ny, best_nz, best_ci)
+    }
+
+    // Parallel-axis ray fallback using RayIter (handles axis-aligned rays cleanly with zero spills).
+    fn raycast_bvh_par(
+        &self,
+        origin: Vec3,
+        dx: f32, dy: f32, dz: f32,
+        init_best_hit: bool,
+        init_best_dist: f32,
+        init_nx: f32, init_ny: f32, init_nz: f32,
+        init_ci: u32,
+        it: &mut RayIter,
+    ) -> (bool, f32, f32, f32, f32, u32) {
+        mut best_hit := init_best_hit
+        mut best_dist := init_best_dist
+        mut best_nx := init_nx
+        mut best_ny := init_ny
+        mut best_nz := init_nz
+        mut best_ci := init_ci
+        d := Vec3::new(dx, dy, dz)
+        self.broadphase.ray_init_into(it, origin, d, best_dist)
+        while true {
+            (ok, uid, _ta) := it.next_hit(&self.broadphase, best_dist)
+            if !ok { break }
+            ci := usize(uid)
+            if ci < usize(self.col_alive.len) && self.col_alive[ci] != u8(0) {
+                xf := self.collider_world_transform(ci)
+                hit := raycast_shape(&self.col_shape[ci], &xf, &self.hulls, origin, d, best_dist)
+                if hit.hit && hit.t <= best_dist {
+                    best_hit = true
+                    best_dist = hit.t
+                    best_nx = hit.normal.x; best_ny = hit.normal.y; best_nz = hit.normal.z
+                    best_ci = u32(ci)
+                }
+            }
+        }
+        (best_hit, best_dist, best_nx, best_ny, best_nz, best_ci)
+    }
+
+    // Zero-alloc closest-hit raycast keeping caller's RayIter signature for API compatibility.
+    pub fn raycast_with_iter(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        it: &mut RayIter,
+    ) -> RaycastHit {
+        if !is_finite_vec3(origin) || !is_finite_vec3(dir) || !is_finite_f32(max_t) || max_t < f32(0.0) {
+            return RaycastHit::miss()
+        }
+        ox := origin.x; oy := origin.y; oz := origin.z
+        mut dx := dir.x; mut dy := dir.y; mut dz := dir.z
+        d_len_sq := dx * dx + dy * dy + dz * dz
+        if d_len_sq <= f32(1.0e-12) {
+            return RaycastHit::miss()
+        }
+        mut inv_len := f32(1.0)
+        mut max_dist := max_t
+        if (d_len_sq - f32(1.0)).abs() > f32(1.0e-5) {
+            d_len := d_len_sq.sqrt()
+            inv_len = f32(1.0) / d_len
+            dx = dx * inv_len
+            dy = dy * inv_len
+            dz = dz * inv_len
+            max_dist = max_t * d_len
+        }
+
+        mut best_hit := false
+        mut best_dist := max_dist
+        mut best_nx := f32(0.0); mut best_ny := f32(1.0); mut best_nz := f32(0.0)
+        mut best_ci := INVALID_INDEX
+
+        // Test infinite planes directly first to tighten best_dist before BVH traversal.
+        plen := usize(self.plane_colliders.len)
+        if plen > usize(0) {
+            d_unit := Vec3::new(dx, dy, dz)
+            mut pi := usize(0)
+            while pi < plen {
+                ci := usize(self.plane_colliders[pi])
+                if self.col_alive[ci] != u8(0) {
+                    xf := self.collider_world_transform(ci)
+                    hit := raycast_shape(&self.col_shape[ci], &xf, &self.hulls, origin, d_unit, best_dist)
+                    if hit.hit && hit.t <= best_dist {
+                        best_hit = true
+                        best_dist = hit.t
+                        best_nx = hit.normal.x; best_ny = hit.normal.y; best_nz = hit.normal.z
+                        best_ci = u32(ci)
+                    }
+                }
+                pi = pi + usize(1)
+            }
+        }
+
+        no_par := dx.abs() > f32(1.0e-8) && dy.abs() > f32(1.0e-8) && dz.abs() > f32(1.0e-8)
+        if no_par && self.broadphase.static_qbvh_root() != NODE_NULL {
+            (qh, qd, qci) := self.raycast_static_qbvh_dist(ox, oy, oz, dx, dy, dz, best_hit, best_dist, best_ci, it)
+            mut fin_h := qh
+            mut fin_d := qd
+            mut fin_ci := qci
+            mut fin_nx := best_nx
+            mut fin_ny := best_ny
+            mut fin_nz := best_nz
+            mut from_dyn := false
+            if self.broadphase.dynamic_root() != NODE_NULL {
+                (dh, dd, dnx, dny, dnz, dci) := self.raycast_bvh_no_par(
+                    origin, ox, oy, oz, dx, dy, dz, fin_h, fin_d, fin_nx, fin_ny, fin_nz, fin_ci, 1,
+                )
+                if dh && (!fin_h || dd < fin_d || dci != fin_ci) {
+                    fin_h = dh; fin_d = dd; fin_ci = dci
+                    fin_nx = dnx; fin_ny = dny; fin_nz = dnz
+                    from_dyn = true
+                }
+            }
+            if !fin_h { return RaycastHit::miss() }
+            if !from_dyn && fin_ci != best_ci {
+                // Compute exact normal & point ONCE for the winning static QBVH hit.
+                ci_u := usize(fin_ci)
+                xf := self.collider_world_transform(ci_u)
+                hit := raycast_shape(&self.col_shape[ci_u], &xf, &self.hulls, origin, Vec3::new(dx, dy, dz), max_dist)
+                if hit.hit {
+                    t := hit.t * inv_len
+                    pt := origin.add(dir.scale(t))
+                    bslot := usize(self.col_body_slot[ci_u])
+                    mut out := RaycastHit::new(t, pt, hit.normal)
+                    out.body_id = BodyId::new(u32(bslot), self.bodies.gen[bslot])
+                    out.collider_id = ColliderId::new(fin_ci, self.col_gen[ci_u])
+                    return out
+                }
+            }
+            t := fin_d * inv_len
+            pt := origin.add(dir.scale(t))
+            ci_u := usize(fin_ci)
+            bslot := usize(self.col_body_slot[ci_u])
+            mut out := RaycastHit::new(t, pt, Vec3::new(fin_nx, fin_ny, fin_nz))
+            out.body_id = BodyId::new(u32(bslot), self.bodies.gen[bslot])
+            out.collider_id = ColliderId::new(fin_ci, self.col_gen[ci_u])
+            return out
+        }
+
+        (bh, bd, bnx, bny, bnz, bci) := if no_par {
+            self.raycast_bvh_no_par(origin, ox, oy, oz, dx, dy, dz, best_hit, best_dist, best_nx, best_ny, best_nz, best_ci, 0)
+        } else {
+            self.raycast_bvh_par(origin, dx, dy, dz, best_hit, best_dist, best_nx, best_ny, best_nz, best_ci, it)
+        }
+
+        if !bh { return RaycastHit::miss() }
+        t := bd * inv_len
+        pt := origin.add(dir.scale(t))
+        ci_u := usize(bci)
+        bslot := usize(self.col_body_slot[ci_u])
+        mut out := RaycastHit::new(t, pt, Vec3::new(bnx, bny, bnz))
+        out.body_id = BodyId::new(u32(bslot), self.bodies.gen[bslot])
+        out.collider_id = ColliderId::new(bci, self.col_gen[ci_u])
+        out
+    }
+
+    // Backwards-compatible wrapper (now delegates to RayIter closest-hit traversal).
+    pub fn raycast_with_scratch(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        _scratch: &mut []u32,
+    ) -> RaycastHit {
+        self.raycast(origin, dir, max_t)
+    }
+
+    pub fn sphere_cast(&self, origin: Vec3, radius: f32, dir: Vec3, max_t: f32) -> ShapeCastHit {
+        if !is_finite_vec3(origin) || !is_finite_vec3(dir) || !is_finite_f32(radius) ||
+            !is_finite_f32(max_t) || radius < f32(0.0) || max_t < f32(0.0)
+        {
+            return ShapeCastHit::miss()
+        }
+        mut best := ShapeCastHit::miss()
+        mut best_t := max_t
+
+        // Test infinite planes directly.
+        plen := usize(self.plane_colliders.len)
+        mut pi := usize(0)
+        while pi < plen {
+            ci := usize(self.plane_colliders[pi])
+            if self.col_alive[ci] != u8(0) {
+                xf := self.collider_world_transform(ci)
+                hit := sphere_cast_shape(&self.col_shape[ci], &xf, &self.hulls, origin, radius, dir, best_t)
+                if hit.hit && hit.t <= best_t {
+                    bslot := usize(self.col_body_slot[ci])
+                    best = hit
+                    best.body_id = BodyId::new(u32(bslot), self.bodies.gen[bslot])
+                    best.collider_id = ColliderId::new(u32(ci), self.col_gen[ci])
+                    best_t = hit.t
+                }
+            }
+            pi = pi + usize(1)
+        }
+
+        end_p := origin.add(dir.scale(max_t))
+        pad := Vec3::splat(radius)
+        swept := Aabb::from_vec3(origin.min(end_p).sub(pad), origin.max(end_p).add(pad))
+        mut cands: []u32 = []
+        mut c := usize(0)
+        while c < QUERY_STACK_CAP {
+            cands.push(u32(0))
+            c = c + usize(1)
+        }
+        n := self.broadphase.query_aabb(&swept, &mut cands)
+        mut k := usize(0)
+        while k < n {
+            ci := usize(cands[k])
+            if ci < usize(self.col_alive.len) && self.col_alive[ci] != u8(0) {
+                xf := self.collider_world_transform(ci)
+                hit := sphere_cast_shape(&self.col_shape[ci], &xf, &self.hulls, origin, radius, dir, best_t)
+                if hit.hit && hit.t <= best_t {
+                    bslot := usize(self.col_body_slot[ci])
+                    best = hit
+                    best.body_id = BodyId::new(u32(bslot), self.bodies.gen[bslot])
+                    best.collider_id = ColliderId::new(u32(ci), self.col_gen[ci])
+                    best_t = hit.t
+                }
+            }
+            k = k + usize(1)
+        }
+        best
+    }
+
+    pub fn overlap_aabb(&self, aabb: &Aabb, out: &mut []ColliderId) -> usize {
+        cap := usize(out.len)
+        if cap == usize(0) { return usize(0) }
+        mut out_n := usize(0)
+        mut cands: []u32 = []
+        mut c := usize(0)
+        while c < QUERY_STACK_CAP {
+            cands.push(u32(0))
+            c = c + usize(1)
+        }
+        n := self.broadphase.query_aabb(aabb, &mut cands)
+        mut k := usize(0)
+        while k < n && out_n < cap {
+            ci := usize(cands[k])
+            if ci < usize(self.col_alive.len) && self.col_alive[ci] != u8(0) {
+                out[out_n] = ColliderId::new(u32(ci), self.col_gen[ci])
+                out_n = out_n + usize(1)
+            }
+            k = k + usize(1)
+        }
+        // Check infinite planes against AABB corners.
+        plen := usize(self.plane_colliders.len)
+        mut pi := usize(0)
+        while pi < plen && out_n < cap {
+            ci := usize(self.plane_colliders[pi])
+            if self.col_alive[ci] != u8(0) {
+                sh := &self.col_shape[ci]
+                xf := self.collider_world_transform(ci)
+                wn := xf.transform_dir(sh.normal)
+                // Support point of AABB in -wn direction.
+                sx := if wn.x >= f32(0.0) { aabb.min.x() } else { aabb.max.x() }
+                sy := if wn.y >= f32(0.0) { aabb.min.y() } else { aabb.max.y() }
+                sz := if wn.z >= f32(0.0) { aabb.min.z() } else { aabb.max.z() }
+                d := sh.plane_d + wn.dot(xf.pos)
+                if wn.x * sx + wn.y * sy + wn.z * sz <= d {
+                    out[out_n] = ColliderId::new(u32(ci), self.col_gen[ci])
+                    out_n = out_n + usize(1)
+                }
+            }
+            pi = pi + usize(1)
+        }
+        out_n
+    }
+
+    pub fn overlap_sphere(&self, center: Vec3, radius: f32, out: &mut []ColliderId) -> usize {
+        cap := usize(out.len)
+        if cap == usize(0) || !is_finite_vec3(center) || !is_finite_f32(radius) || radius < f32(0.0) {
+            return usize(0)
+        }
+        mut out_n := usize(0)
+        mut cands: []u32 = []
+        mut c := usize(0)
+        while c < QUERY_STACK_CAP {
+            cands.push(u32(0))
+            c = c + usize(1)
+        }
+        n := self.broadphase.overlap_sphere_candidates(center, radius, &mut cands)
+        mut k := usize(0)
+        while k < n && out_n < cap {
+            ci := usize(cands[k])
+            if ci < usize(self.col_alive.len) && self.col_alive[ci] != u8(0) {
+                pid := self.col_proxy_id[ci]
+                if pid != INVALID_INDEX {
+                    aabb := self.broadphase.get_tight_aabb(pid)
+                    if !sphere_overlaps_shape_aabb(center, radius, &aabb) {
+                        k = k + usize(1)
+                        continue
+                    }
+                }
+                out[out_n] = ColliderId::new(u32(ci), self.col_gen[ci])
+                out_n = out_n + usize(1)
+            }
+            k = k + usize(1)
+        }
+        plen := usize(self.plane_colliders.len)
+        mut pi := usize(0)
+        while pi < plen && out_n < cap {
+            ci := usize(self.plane_colliders[pi])
+            if self.col_alive[ci] != u8(0) {
+                sh := &self.col_shape[ci]
+                xf := self.collider_world_transform(ci)
+                wn := xf.transform_dir(sh.normal)
+                d := sh.plane_d + wn.dot(xf.pos)
+                if wn.dot(center) - d <= radius {
+                    out[out_n] = ColliderId::new(u32(ci), self.col_gen[ci])
+                    out_n = out_n + usize(1)
+                }
+            }
+            pi = pi + usize(1)
+        }
+        out_n
+    }
+}
