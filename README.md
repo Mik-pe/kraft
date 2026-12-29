@@ -1,6 +1,6 @@
 # kraft
 
-Fast, pure-[Dunder](https://github.com/Mik-pe/dunder) 2.8.0 3D rigid body physics engine — *kraft* (Swedish for *force*) — built on [`prick`](https://github.com/Mik-pe/prick) explicit SIMD linear algebra.
+Fast, pure-[Dunder](https://github.com/Mik-pe/dunder) 2.8.0 3D rigid body physics engine — *kraft* (Swedish for *force*) — built on [`prick`](https://github.com/ugla-ai/prick) explicit SIMD linear algebra.
 
 - **100% pure Dunder 2.8.0** — zero C/C++ shims, single runtime dependency on `prick` (`capabilities = ["unsafe"]`).
 - **Right-handed Y-up coordinates** — meters / kilograms / seconds, contact normal `A -> B`, Hamilton `[x, y, z, w]` quaternions.
