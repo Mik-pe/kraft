@@ -5,4 +5,4 @@ root = "src/lib.ddr"
 test_root = "tests/suite.ddr"
 
 [dependencies]
-prick = { path = "../prick", capabilities = ["unsafe"] }
+prick = { git = "https://github.com/ugla-ai/prick.git", rev = "cef114c8d4ad277adaf79101d878f3af7258151e", capabilities = ["unsafe"] }

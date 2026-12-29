@@ -14,7 +14,7 @@ Fast, pure-[Dunder](https://github.com/Mik-pe/dunder) 2.8.0 3D rigid body physic
 
 ## Usage & Verification
 
-Run formatting and all 58 unit + end-to-end tests (requires Dunder 2.8.0+ and sibling `../prick`):
+Run formatting and all 58 unit + end-to-end tests (requires Dunder 2.9.0+):
 
 ```sh
 dunder fmt --check
